@@ -979,7 +979,7 @@ v3dX(cmd_buffer_emit_render_pass_rcl)(struct v3dv_cmd_buffer *cmd_buffer)
    cl_emit(rcl, TILE_RENDERING_MODE_CFG_COMMON, config) {
       config.image_width_pixels = framebuffer->width;
       config.image_height_pixels = framebuffer->height;
-      config.number_of_render_targets = MAX2(subpass->color_count, 1);
+      config.number_of_render_targets = MAX2(subpass->render_target_count, 1);
       config.multisample_mode_4x = tiling->msaa;
       config.double_buffer_in_non_ms_mode = tiling->double_buffer;
 #if V3D_VERSION == 42
@@ -1096,7 +1096,7 @@ v3dX(cmd_buffer_emit_render_pass_rcl)(struct v3dv_cmd_buffer *cmd_buffer)
 #if V3D_VERSION >= 71
    uint32_t base_addr = 0;
 #endif
-   for (uint32_t i = 0; i < subpass->color_count; i++) {
+   for (uint32_t i = 0; i < subpass->render_target_count; i++) {
       uint32_t attachment_idx = subpass->color_attachments[i];
       if (attachment_idx == VK_ATTACHMENT_UNUSED) {
 #if V3D_VERSION >= 71
@@ -1204,7 +1204,7 @@ v3dX(cmd_buffer_emit_render_pass_rcl)(struct v3dv_cmd_buffer *cmd_buffer)
    /* If we don't have any color RTs, we still need to emit one and flag
     * it as not used using stride = 1.
     */
-   if (subpass->color_count == 0) {
+   if (!subpass->render_target_count) {
       cl_emit(rcl, TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1, rt) {
          rt.stride = 1;
       }
@@ -1866,9 +1866,12 @@ cmd_buffer_decide_global_ez_enable(struct v3dv_cmd_buffer *cmd_buffer)
    }
 
 #if V3D_VERSION == 42
-   /* Using early-Z in a render pass split in a suspend/resume chain can
-    * violate the early-Z constraints on V3D 4.2, so disable it for the whole
-    * chain.
+   /* FIXME: in v42 if the resuming job gets an incompatible EZ direction
+    * we need to turn off EZ in the RCL for the entire chain. Identifying
+    * this scenario would require that we inspect the entire chain of jobs
+    * at submit time to merge the EZ behavior and then patch the RCL of the
+    * first job in the chain accordingly, like we do for the resume address.
+    * For now we just disable eZ for the entire chain.
     */
    if (state->suspending || state->resuming) {
       perf_debug("Suspending or resuming a render pass disables early-Z tests.\n");
@@ -1947,12 +1950,8 @@ cmd_buffer_update_ez_state(struct v3dv_cmd_buffer *cmd_buffer,
        !BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE) &&
        !BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_DS_DEPTH_COMPARE_OP)) {
       cmd_buffer->state.ez_state = pipeline->ez_state;
-      cmd_buffer->state.incompatible_ez_test =
-         pipeline->incompatible_ez_test;
    } else {
-      v3dv_compute_ez_state(dyn, pipeline,
-                            &cmd_buffer->state.ez_state,
-                            &cmd_buffer->state.incompatible_ez_test);
+      v3dv_compute_ez_state(dyn, pipeline, &cmd_buffer->state.ez_state);
    }
 
    struct v3dv_job *job = cmd_buffer->state.job;
@@ -2011,16 +2010,38 @@ cmd_buffer_update_ez_state(struct v3dv_cmd_buffer *cmd_buffer,
        */
       if (job->ez_state == V3D_EZ_UNDECIDED) {
          job->ez_state = cmd_buffer->state.ez_state;
-      } else if (job->ez_state != pipeline->ez_state) {
+      } else if (job->ez_state != cmd_buffer->state.ez_state) {
          disable_ez = true;
          incompatible_test = true;
       }
       break;
 
-   case V3D_EZ_DISABLED:
-         disable_ez = true;
-         incompatible_test = cmd_buffer->state.incompatible_ez_test;
+   case V3D_EZ_DISABLED: {
+      disable_ez = true;
+
+#if V3D_VERSION == 42
+      /* EZ may be disabled for reasons other than the depth test (such as
+       * stencil or the FS writing depth), but if the draw writes depth, its
+       * depth test still needs to be compatible with the EZ direction of the
+       * job, or the EZ buffer would no longer match the depth buffer. If we
+       * haven't decided on a direction yet, pick the one of this draw.
+       */
+      if (!cmd_buffer->state.z_updates_enable)
+         break;
+
+      enum v3dv_ez_state test_dir =
+         v3dv_compare_op_ez_direction(dyn->ds.depth.compare_op);
+      if (test_dir == V3D_EZ_DISABLED) {
+         incompatible_test = true;
+      } else if (test_dir != V3D_EZ_UNDECIDED) {
+         if (job->ez_state == V3D_EZ_UNDECIDED)
+            job->ez_state = test_dir;
+         else if (job->ez_state != test_dir)
+            incompatible_test = true;
+      }
+#endif
       break;
+   }
    }
 
    if (job->first_ez_state == V3D_EZ_UNDECIDED && !disable_ez) {
@@ -2065,6 +2086,19 @@ merge_secondary_ez_state(struct v3dv_cmd_buffer *primary,
       p->ez_state = V3D_EZ_DISABLED;
       return;
    }
+
+   /* Draws in the secondary that write depth with EZ disabled may have
+    * picked a direction even if there are no EZ draws.
+    */
+   if (!s->has_ez_draws) {
+      if (s->ez_state != V3D_EZ_UNDECIDED) {
+         if (p->ez_state == V3D_EZ_UNDECIDED)
+            p->ez_state = s->ez_state;
+         else if (p->ez_state != s->ez_state)
+            p->ez_state = V3D_EZ_DISABLED;
+      }
+      return;
+   }
 #endif
 
    if (!s->has_ez_draws)
@@ -2086,20 +2120,33 @@ merge_secondary_ez_state(struct v3dv_cmd_buffer *primary,
       break;
 
    case V3D_EZ_LT_LE:
-   case V3D_EZ_GT_GE:
-      if (s->first_ez_state != V3D_EZ_UNDECIDED &&
-          s->first_ez_state != p->ez_state) {
+   case V3D_EZ_GT_GE: {
+      /* The direction may have been picked by a draw with EZ disabled after
+       * EZ draws with EQUAL or NEVER tests.
+       */
+      enum v3dv_ez_state s_dir =
+         s->first_ez_state != V3D_EZ_UNDECIDED ? s->first_ez_state :
+                                                 s->ez_state;
+      if ((s_dir == V3D_EZ_LT_LE || s_dir == V3D_EZ_GT_GE) &&
+          s_dir != p->ez_state) {
          /* The secondary's early-Z draws use the opposite direction;
           * conflict, give up early-Z.
           */
          p->first_ez_state = V3D_EZ_DISABLED;
          p->ez_state = V3D_EZ_DISABLED;
       } else {
-         /* Compatible direction. */
+         /* Compatible direction. The primary's direction may have been
+          * picked by draws with EZ disabled, so it may not have any EZ
+          * draws yet.
+          */
+         if (p->first_ez_state == V3D_EZ_UNDECIDED)
+            p->first_ez_state = p->ez_state;
+         p->has_ez_draws = true;
          if (s->ez_state == V3D_EZ_DISABLED)
             p->ez_state = V3D_EZ_DISABLED;
       }
       break;
+   }
 
    case V3D_EZ_DISABLED:
       /* The primary already gave up, but the secondary's draws used early-Z,
@@ -2185,6 +2232,9 @@ v3dX(cmd_buffer_emit_configuration_bits)(struct v3dv_cmd_buffer *cmd_buffer)
    BITSET_CLEAR(dyn->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE);
    BITSET_CLEAR(dyn->dirty, MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_ENABLE);
    BITSET_CLEAR(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_TEST_ENABLE);
+   BITSET_CLEAR(dyn->dirty, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE);
+   BITSET_CLEAR(dyn->dirty, MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE);
+   BITSET_CLEAR(dyn->dirty, MESA_VK_DYNAMIC_DS_DEPTH_COMPARE_OP);
    BITSET_CLEAR(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE);
    BITSET_CLEAR(dyn->dirty, MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE);
 }
@@ -2993,6 +3043,43 @@ v3dX(cmd_buffer_emit_draw_indexed)(struct v3dv_cmd_buffer *cmd_buffer,
    }
 }
 
+/* The indirect draw packets store the stride between records in 8 bits,
+ * in units of 4 bytes.
+ */
+#define V3D_MAX_INDIRECT_STRIDE (255 * 4)
+
+struct v3dv_indirect_draw_split {
+   uint32_t packets;
+   uint32_t draws_per_packet;
+   uint32_t stride;
+};
+
+static struct v3dv_indirect_draw_split
+get_indirect_draw_split(uint32_t draw_count, uint32_t stride,
+                        uint32_t record_size)
+{
+   /* stride is ignored for a single draw, so it can hold any value. */
+   if (draw_count == 1)
+      stride = record_size;
+
+   if (stride <= V3D_MAX_INDIRECT_STRIDE) {
+      return (struct v3dv_indirect_draw_split) {
+         .packets = 1,
+         .draws_per_packet = draw_count,
+         .stride = stride,
+      };
+   }
+
+   /* Vulkan allows strides larger than V3D_MAX_INDIRECT_STRIDE. For such
+    * case, we emit one packet per draw.
+    */
+   return (struct v3dv_indirect_draw_split) {
+      .packets = draw_count,
+      .draws_per_packet = 1,
+      .stride = record_size,
+   };
+}
+
 void
 v3dX(cmd_buffer_emit_draw_indirect)(struct v3dv_cmd_buffer *cmd_buffer,
                                     struct v3dv_buffer *buffer,
@@ -3007,16 +3094,23 @@ v3dX(cmd_buffer_emit_draw_indirect)(struct v3dv_cmd_buffer *cmd_buffer,
       &cmd_buffer->vk.dynamic_graphics_state;
    uint32_t hw_prim_type = v3dv_pipeline_primitive(dyn->ia.primitive_topology);
 
-   v3dv_cl_ensure_space_with_branch(
-      &job->bcl, cl_packet_length(INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS));
-   v3dv_return_if_oom(cmd_buffer, NULL);
+   const struct v3dv_indirect_draw_split split =
+      get_indirect_draw_split(drawCount, stride,
+                              sizeof(VkDrawIndirectCommand));
 
-   cl_emit(&job->bcl, INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS, prim) {
-      prim.mode = hw_prim_type;
-      prim.number_of_draw_indirect_array_records = drawCount;
-      prim.stride_in_multiples_of_4_bytes = stride >> 2;
-      prim.address = v3dv_cl_address(buffer->mem->bo,
-                                     buffer->mem_offset + offset);
+   for (uint32_t i = 0; i < split.packets; i++) {
+      v3dv_cl_ensure_space_with_branch(
+         &job->bcl, cl_packet_length(INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS));
+      v3dv_return_if_oom(cmd_buffer, NULL);
+
+      cl_emit(&job->bcl, INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS, prim) {
+         prim.mode = hw_prim_type;
+         prim.number_of_draw_indirect_array_records = split.draws_per_packet;
+         prim.stride_in_multiples_of_4_bytes = split.stride >> 2;
+         prim.address = v3dv_cl_address(buffer->mem->bo,
+                                        buffer->mem_offset + offset +
+                                        (uint64_t)i * stride);
+      }
    }
 }
 
@@ -3035,18 +3129,25 @@ v3dX(cmd_buffer_emit_indexed_indirect)(struct v3dv_cmd_buffer *cmd_buffer,
    uint32_t hw_prim_type = v3dv_pipeline_primitive(dyn->ia.primitive_topology);
    uint8_t index_type = ffs(cmd_buffer->state.index_buffer.index_size) - 1;
 
-   v3dv_cl_ensure_space_with_branch(
-      &job->bcl, cl_packet_length(INDIRECT_INDEXED_INSTANCED_PRIM_LIST));
-   v3dv_return_if_oom(cmd_buffer, NULL);
+   const struct v3dv_indirect_draw_split split =
+      get_indirect_draw_split(drawCount, stride,
+                              sizeof(VkDrawIndexedIndirectCommand));
 
-   cl_emit(&job->bcl, INDIRECT_INDEXED_INSTANCED_PRIM_LIST, prim) {
-      prim.index_type = index_type;
-      prim.mode = hw_prim_type;
-      prim.enable_primitive_restarts = dyn->ia.primitive_restart_enable;
-      prim.number_of_draw_indirect_indexed_records = drawCount;
-      prim.stride_in_multiples_of_4_bytes = stride >> 2;
-      prim.address = v3dv_cl_address(buffer->mem->bo,
-                                     buffer->mem_offset + offset);
+   for (uint32_t i = 0; i < split.packets; i++) {
+      v3dv_cl_ensure_space_with_branch(
+         &job->bcl, cl_packet_length(INDIRECT_INDEXED_INSTANCED_PRIM_LIST));
+      v3dv_return_if_oom(cmd_buffer, NULL);
+
+      cl_emit(&job->bcl, INDIRECT_INDEXED_INSTANCED_PRIM_LIST, prim) {
+         prim.index_type = index_type;
+         prim.mode = hw_prim_type;
+         prim.enable_primitive_restarts = dyn->ia.primitive_restart_enable;
+         prim.number_of_draw_indirect_indexed_records = split.draws_per_packet;
+         prim.stride_in_multiples_of_4_bytes = split.stride >> 2;
+         prim.address = v3dv_cl_address(buffer->mem->bo,
+                                        buffer->mem_offset + offset +
+                                        (uint64_t)i * stride);
+      }
    }
 }
 
@@ -3070,14 +3171,24 @@ v3dX(cmd_buffer_suspend)(struct v3dv_cmd_buffer *cmd_buffer)
 }
 
 void
-v3dX(job_patch_resume_address)(struct v3dv_job *first_suspend,
-                               struct v3dv_job *suspend,
-                               struct v3dv_job *resume)
+v3dX(job_patch_resume)(struct v3dv_job *first_suspend,
+                       struct v3dv_job *suspend,
+                       struct v3dv_job *resume)
 {
    assert(resume && resume->resuming);
-   assert(first_suspend && first_suspend->suspending);
+   assert(first_suspend && first_suspend->suspending &&
+          !first_suspend->resuming);
    assert(suspend && suspend->suspending);
    assert(suspend->suspend_branch_inst_ptr != NULL);
+
+   /* Only the first job in the chain is submitted, so state that is consumed
+    * at submit time must match across the chain. Barriers and performance
+    * queries recorded inside the render pass split the job, and they are not
+    * allowed between the suspended and the resumed render pass instances, so
+    * a resumed job can never carry its own serialization or perf state.
+    */
+   assert(!resume->serialize && !resume->needs_bcl_sync);
+   assert(resume->perf == first_suspend->perf);
 
    struct v3dv_bo *resume_bo =
       list_first_entry(&resume->bcl.bo_list, struct v3dv_bo, list_link);
@@ -3089,12 +3200,14 @@ v3dX(job_patch_resume_address)(struct v3dv_job *first_suspend,
    uint8_t *rewrite_addr = (uint8_t *) suspend->suspend_branch_inst_ptr;
    cl_packet_pack(BRANCH)(NULL, rewrite_addr, &branch);
 
-   if (resume != first_suspend) {
-      set_foreach(resume->bos, entry) {
-         struct v3dv_bo *bo = (void *)entry->key;
-         v3dv_job_add_bo(first_suspend, bo);
-      }
+   set_foreach(resume->bos, entry) {
+      struct v3dv_bo *bo = (void *)entry->key;
+      v3dv_job_add_bo(first_suspend, bo);
    }
+
+   first_suspend->uses_buffer_device_address |=
+      resume->uses_buffer_device_address;
+   first_suspend->tmu_dirty_rcl |= resume->tmu_dirty_rcl;
 
    first_suspend->suspended_bcl_end = resume->bcl.bo->offset +
                                       v3dv_cl_offset(&resume->bcl);

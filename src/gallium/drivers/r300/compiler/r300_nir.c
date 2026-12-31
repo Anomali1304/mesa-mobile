@@ -6,10 +6,10 @@
 #include "r300_nir.h"
 
 #include "compiler/nir/nir_builder.h"
-#include "r300_screen.h"
 #include "util/log.h"
 #include "util/u_endian.h"
 #include "util/u_math.h"
+#include "r300_screen.h"
 
 static bool
 r300_nir_stub_deriv_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -85,6 +85,24 @@ r300_should_vectorize_instr(const nir_instr *instr, const void *data)
    if (instr->type != nir_instr_type_alu)
       return 0;
 
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+
+   /* The hardware computes one component at a time. Packing the results
+    * can add moves when their users need different channels.
+    */
+   switch (alu->op) {
+   case nir_op_frcp:
+   case nir_op_frsq:
+   case nir_op_fexp2:
+   case nir_op_flog2:
+   case nir_op_fsin:
+   case nir_op_fcos:
+   case nir_op_fpow:
+      return 1;
+   default:
+      break;
+   }
+
    /* Vectorization can make the constant layout worse and increase
     * the constant register usage. The worst scenario is vectorization
     * of lowered indirect register access, where we access i-th element
@@ -105,7 +123,6 @@ r300_should_vectorize_instr(const nir_instr *instr, const void *data)
     * So for now just don't vectorize anything that loads constants.
     */
    if (*too_many_ubos) {
-      nir_alu_instr *alu = nir_instr_as_alu(instr);
       unsigned num_srcs = nir_op_infos[alu->op].num_inputs;
       for (unsigned i = 0; i < num_srcs; i++) {
          if (nir_src_is_const(alu->src[i].src)) {
@@ -307,7 +324,7 @@ r300_optimize_nir(struct nir_shader *s, struct r300_screen *screen)
       if (s->info.stage == MESA_SHADER_VERTEX) {
          if (!is_r500)
             NIR_PASS(progress, s, r300_nir_lower_bool_to_float);
-         NIR_PASS(progress, s, r300_nir_fuse_fround_d3d9);
+         NIR_PASS(progress, s, r300_nir_opt_vs_rounding);
       }
       NIR_PASS(progress, s, nir_opt_constant_folding);
       NIR_PASS(progress, s, nir_opt_remove_phis);
@@ -426,7 +443,8 @@ r300_check_fs_inputs(nir_shader *s)
 
    if (num_coord_inputs > 8) {
       return ralloc_asprintf(s, "Fragment shader uses %u coordinate interpolators, "
-                            "but R300/R400 support only 8.", num_coord_inputs);
+                                "but R300/R400 support only 8.",
+                             num_coord_inputs);
    }
 
    return NULL;
@@ -473,7 +491,7 @@ r300_nir_add_wpos(nir_shader *nir, nir_variable **wpos_var_out)
       return nir_no_progress(impl);
 
    int last_var = -1;
-   nir_foreach_shader_out_variable(var, nir) {
+   nir_foreach_shader_out_variable (var, nir) {
       if (var->data.location >= VARYING_SLOT_VAR0 &&
           var->data.location < VARYING_SLOT_PATCH0) {
          int slot = var->data.location - VARYING_SLOT_VAR0;
@@ -492,8 +510,8 @@ r300_nir_add_wpos(nir_shader *nir, nir_variable **wpos_var_out)
 
    nir_builder b = nir_builder_create(impl);
 
-   nir_foreach_block(block, impl) {
-      nir_foreach_instr_safe(instr, block) {
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr_safe (instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);

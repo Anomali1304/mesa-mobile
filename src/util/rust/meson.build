@@ -9,8 +9,6 @@ _util_rust_args = [
   '-Aclippy::identity_op',
   '-Aclippy::len_zero',
   '-Aclippy::manual_range_contains',
-  # normally this is a good one, but we use it where the "better" code is worse
-  '-Aclippy::needless_range_loop',
   '-Aclippy::redundant_field_names',
   '-Aclippy::upper_case_acronyms',
   '-Aclippy::vec_box',
@@ -38,6 +36,7 @@ _util_bindgen_args = [
 _util_binding_types = [
   'pipe_format',
   'util_format_*',
+  '.*_stats',
 ]
 
 foreach type : _util_binding_types
@@ -79,6 +78,7 @@ _libmesa_util_bindings_rs = static_library(
   structured_sources([
     'bindings/lib.rs',
     _util_rust_bindgen,
+    shader_stats_rs,
   ]),
   gnu_symbol_visibility : 'hidden',
   rust_abi : 'rust',

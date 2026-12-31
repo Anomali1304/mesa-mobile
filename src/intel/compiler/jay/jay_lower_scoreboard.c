@@ -26,7 +26,7 @@ def_to_sbid_key(jay_function *func, jay_inst *I, jay_def x)
     *
     * TODO: Optimize this for Xe2 perhaps.
     */
-   if (x.file == GPR || x.file == UGPR) {
+   if (x.file == GPR || x.file == UGPR || x.file == GATHER) {
       return jay_def_to_footprint(func, I, x, JAY_TYPE_U32);
    } else {
       return (struct jay_footprint){ 0 };
@@ -257,17 +257,6 @@ merge_sbid_edges(struct swsb_sbid_edge *dst, const struct swsb_sbid_edge *src)
    return changed;
 }
 
-static inline unsigned
-hash_block_index(unsigned index)
-{
-   index ^= index >> 16;
-   index *= 0x85ebca6b;
-   index ^= index >> 13;
-   index *= 0xc2b2ae35;
-   index ^= index >> 16;
-   return index;
-}
-
 static inline void
 sync_sbids(jay_builder *b, uint32_t mask, gen_sbid_mode mode)
 {
@@ -321,7 +310,7 @@ lower_sbid_local(jay_function *func,
    /* Try to reduce conflicts across control flow edges by selecting a random
     * number to XOR with the roundrobin counter.
     */
-   unsigned hash = hash_block_index(block->index);
+   unsigned hash = hash_block_index(block);
 
    /* We assign SBIDs as soon as we first reach the block, this avoids any
     * unnecessary SBID conflicts between edges of a block and it's dominators,
@@ -736,18 +725,17 @@ jay_lower_scoreboard_trivial(jay_shader *shader)
 void
 jay_lower_scoreboard(jay_shader *shader)
 {
-   u32_per_pipe *regdists =
-      malloc(sizeof(*regdists) * jay_footprint_base(shader, ~0));
+   uint32_t nr_keys = jay_footprint_base(shader, ~0);
+   u32_per_pipe *regdists = malloc(sizeof(*regdists) * nr_keys);
 
    unsigned max_blocks = 0;
    jay_foreach_function(shader, f)
       max_blocks = MAX2(max_blocks, f->num_blocks);
 
-   uint32_t nr_sbid_keys = jay_footprint_base(shader, UGPR + 1);
    unsigned max_sbids = intel_device_info_max_sbids(shader->devinfo);
 
    struct swsb_sbid_state sbid_state;
-   init_sbid_state(&sbid_state, max_blocks, nr_sbid_keys, max_sbids);
+   init_sbid_state(&sbid_state, max_blocks, nr_keys, max_sbids);
 
    u_worklist sbid_worklist;
    u_worklist_init(&sbid_worklist, max_blocks, sbid_state.mem_ctx);

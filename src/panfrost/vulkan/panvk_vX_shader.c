@@ -1070,6 +1070,10 @@ panvk_get_spirv_options(UNUSED struct vk_physical_device *vk_pdev,
 #if PAN_ARCH == 9
       .mediump_16bit_alu = panvk_v9_mediump(),
       .mediump_16bit_derivatives = panvk_v9_mediump(),
+      .mediump_16bit_tex =
+         panvk_v9_mediump() && !pan_env_flag("PANVK_V9_NO_MEDIUMP_TEX"),
+      .mediump_16bit_tex_by_image =
+         panvk_v9_mediump() && !pan_env_flag("PANVK_V9_NO_MEDIUMP_IMAGE"),
 #endif
    };
 }
@@ -1140,7 +1144,6 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
 #endif
 
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
-   NIR_PASS(_, nir, nir_split_var_copies);
 
    NIR_PASS(_, nir, nir_opt_copy_prop_vars);
    NIR_PASS(_, nir, nir_opt_combine_stores, nir_var_all);
@@ -1196,6 +1199,19 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
 static unsigned panvk_ubo_push_budget(void);
 #endif
 
+#if PAN_ARCH == 9
+/* PANVK_V9_NO_EARLY_ATEST=1 keeps the coverage test at the end of the fragment
+ * shaders (control). */
+static bool
+panvk_no_alpha_to_coverage(const struct vk_graphics_pipeline_state *state)
+{
+   return state && state->ms && !state->ms->alpha_to_coverage_enable &&
+          !BITSET_TEST(state->dynamic,
+                       MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) &&
+          !pan_env_flag("PANVK_V9_NO_EARLY_ATEST");
+}
+#endif
+
 static void
 panvk_hash_state(struct vk_physical_device *device,
                  const struct vk_graphics_pipeline_state *state,
@@ -1228,6 +1244,10 @@ panvk_hash_state(struct vk_physical_device *device,
       if (stages & VK_SHADER_STAGE_VERTEX_BIT)
          _mesa_blake3_update(&blake3_ctx, &state->vertex_input_robustness,
                              sizeof(state->vertex_input_robustness));
+      if (stages & VK_SHADER_STAGE_FRAGMENT_BIT) {
+         const bool no_a2c = panvk_no_alpha_to_coverage(state);
+         _mesa_blake3_update(&blake3_ctx, &no_a2c, sizeof(no_a2c));
+      }
 #endif
    }
 
@@ -1266,6 +1286,15 @@ panvk_hash_state(struct vk_physical_device *device,
       pan_env_flag("PANVK_V9_NO_PILOT") != NULL,
       pan_env_flag("PANVK_V9_NO_PILOT_ORDER") != NULL,
       pan_env_flag("PAN_NO_ONE_LANE") != NULL,
+      pan_env_flag("PAN_NO_WIDE_FUSE") != NULL,
+      pan_env_flag("PAN_NO_PACK_HALVES") != NULL,
+      pan_env_flag("PAN_NO_SHARE_CONSTANTS") != NULL,
+      pan_env_flag("PAN_NO_COPY_HINTS") != NULL,
+      pan_env_flag("PAN_NO_TIGHT_RA") != NULL,
+      pan_env_flag("PAN_NO_PHI_PRECISION") != NULL,
+      pan_env_flag("PANVK_V9_NO_PILOT_BOOLEANS") != NULL,
+      pan_env_flag("PANVK_V9_NO_REASSOC") != NULL,
+      pan_env_flag("PANVK_V9_NO_LEAN_RETRY") != NULL,
       pan_env_flag("PANVK_V9_GS_NO_ATOMIC_LOG") != NULL,
       pan_env_flag("PANVK_V9_VS_ATOMICS_SPLIT") != NULL,
       pan_env_flag("PANVK_V9_NO_MINMAX") != NULL,
@@ -1276,6 +1305,7 @@ panvk_hash_state(struct vk_physical_device *device,
       pan_env_flag("PANVK_V9_GS_RAST_BASE0") != NULL,
       pan_env_flag("PANVK_V9_CLIP_KILL_FPK") != NULL,
       pan_env_flag("PANVK_V9_ALLOW_TESS_GS") != NULL,
+      pan_env_flag("PANVK_V9_NO_FOLD_BUF_IDX") != NULL,
       pan_env_flag("PANVK_V9_EARLY_COVERAGE") != NULL,
       pan_env_flag("PANVK_V9_NO_TESS") != NULL,
       pan_env_flag("PANVK_V9_NO_GS") != NULL,
@@ -1371,6 +1401,47 @@ valhall_lower_get_ssbo_size(struct nir_builder *b,
       .align_mul = PANVK_DESCRIPTOR_SIZE, .align_offset = 4);
 
    nir_def_replace(&intr->def, size);
+   return true;
+}
+
+static bool
+valhall_lower_robust_store_ssbo(struct nir_builder *b,
+                                nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_ssbo)
+      return false;
+
+   const VkPipelineRobustnessBufferBehaviorEXT *storage_buffers = data;
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_def *value = intr->src[0].ssa;
+   nir_def *index = intr->src[1].ssa;
+   nir_def *offset = intr->src[2].ssa;
+
+   nir_def *size = nir_get_ssbo_size(b, 32, index);
+   nir_def *bound = size;
+
+   if (*storage_buffers ==
+       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT) {
+      unsigned bytes = value->num_components * value->bit_size / 8;
+      nir_def *valid = nir_ult(b, nir_iadd_imm(b, offset, bytes - 1), size);
+
+      bound = nir_bcsel(b, valid, size, nir_imm_int(b, 0));
+   }
+
+   nir_def *packed_index =
+      nir_iadd(b, nir_channel(b, index, 0), nir_channel(b, index, 1));
+   nir_def *base =
+      nir_load_ssbo_address(b, 1, 64, packed_index, nir_imm_int(b, 0));
+
+   nir_store_global_bounded(b, value, base, offset, bound,
+                            .write_mask = nir_intrinsic_write_mask(intr),
+                            .access = nir_intrinsic_access(intr),
+                            .align_mul = nir_intrinsic_align_mul(intr),
+                            .align_offset = nir_intrinsic_align_offset(intr));
+
+   nir_instr_remove(&intr->instr);
    return true;
 }
 
@@ -1489,7 +1560,14 @@ lower_load_push_consts(nir_shader *nir, struct panvk_shader_variant *shader)
          .limit = 64,
          .expensive_alu_ok = true,
       };
-      NIR_PASS(progress, nir, nir_opt_peephole_select, &peephole_select_options);
+#if PAN_ARCH == 9
+      const unsigned uniform_limit =
+         debug_get_num_option("PAN_UNIFORM_IF_LIMIT", 6);
+#else
+      const unsigned uniform_limit = 64;
+#endif
+      NIR_PASS(progress, nir, pan_nir_opt_flatten_ifs,
+               &peephole_select_options, uniform_limit);
       NIR_PASS(progress, nir, nir_opt_algebraic);
       NIR_PASS(progress, nir, nir_opt_constant_folding);
    } while (progress);
@@ -1622,7 +1700,6 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
    panvk_per_arch(nir_lower_descriptors)(nir, dev, rs, set_layout_count,
                                          set_layouts, state, desc_info);
 
-   NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_lower_var_copies);
    NIR_PASS(_, nir, nir_lower_memcpy);
 
@@ -1638,8 +1715,17 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
    /* nir_lower_ssbo lowers SSBO writes to unbounded store_global, so the
     * descriptor-level bounds check Mali HW does for native buffer
     * loads/stores is bypassed. Insert software bounds checks here for SSBO
-    * accesses when robust storage buffer access is requested. */
+    * accesses when robust storage buffer access is requested.
+    *
+    * If the backend has store_global_bounded, stores are turned into that
+    * first. The bounds check is then part of the instruction, and only
+    * atomics are left for the software checks. */
    if (rs->storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT) {
+      if (nir->options->has_store_global_bounded)
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+                  valhall_lower_robust_store_ssbo, nir_metadata_control_flow,
+                  (void *)&rs->storage_buffers);
+
       NIR_PASS(_, nir, nir_lower_robust_access, is_robust_ssbo_intr, NULL);
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_dce);
@@ -2445,6 +2531,15 @@ panvk_lower_nir_io(nir_shader *nir)
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_opt_dce);
+
+   /* Drop lowered I/O before changing the shader stage. Compact clip/cull
+    * arrays lose their per-vertex interpretation in a VS or CS.
+    */
+   if (nir->info.stage == MESA_SHADER_GEOMETRY ||
+       nir->info.stage == MESA_SHADER_TESS_CTRL ||
+       nir->info.stage == MESA_SHADER_TESS_EVAL)
+      NIR_PASS(_, nir, nir_remove_dead_variables,
+               nir_var_shader_in | nir_var_shader_out, NULL);
 }
 
 #if PAN_ARCH == 9
@@ -2750,13 +2845,77 @@ panvk_v9_probe_early_zs(nir_shader *nir, nir_def *entry_coverage,
 
 #if PAN_ARCH == 9
 /* Pilot shaders: what only depends on uniforms is computed once per draw. Sizes
- * are in 32-bit words of the FAU. */
+ * are in halves of the 32-bit words of the FAU. */
+static bool
+panvk_v9_pilot_halves(void)
+{
+   return !pan_env_flag("PANVK_V9_NO_PILOT_HALVES");
+}
+
+/* All values that something is compared with further on: with a uniform rounded
+ * once more other pixels are discarded. One walk from the end of the shader, a
+ * value is always used behind its definition (but for phis, not followed). */
+static struct set *
+panvk_v9_find_compared(nir_shader *nir)
+{
+   struct set *compared = _mesa_pointer_set_create(NULL);
+
+   nir_foreach_block_reverse(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr_reverse(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+
+         nir_foreach_use_including_if(use, &nir_instr_as_alu(instr)->def) {
+            nir_instr *user = nir_src_is_if(use) ? NULL
+                                                 : nir_src_use_instr(use);
+
+            if (!user ||
+                (user->type == nir_instr_type_alu &&
+                 (nir_alu_instr_is_comparison(nir_instr_as_alu(user)) ||
+                  _mesa_set_search(compared, user)))) {
+               _mesa_set_add(compared, instr);
+               break;
+            }
+         }
+      }
+   }
+
+   return compared;
+}
+
+/* A uniform that is only used in 16-bit math has to be converted for every
+ * pixel, and takes a whole word. Let the pilot do it. */
+static bool
+panvk_v9_pilot_converts(const nir_alu_instr *alu, const void *compared)
+{
+   if ((alu->op != nir_op_f2fmp && alu->op != nir_op_f2f16) ||
+       !panvk_v9_pilot_halves() ||
+       _mesa_set_search((struct set *)compared, &alu->instr))
+      return false;
+
+   nir_foreach_use_including_if(use, &alu->def) {
+      if (nir_src_is_if(use) ||
+          nir_src_use_instr(use)->type != nir_instr_type_alu ||
+          nir_instr_as_alu(nir_src_use_instr(use))->op == nir_op_f2f32)
+         return false;
+   }
+
+   return true;
+}
+
 static void
 panvk_v9_pilot_def_size(nir_def *def, unsigned *size, unsigned *align,
                         nir_preamble_class *class)
 {
-   *size = DIV_ROUND_UP(def->num_components * MAX2(def->bit_size, 8), 32);
-   *align = def->bit_size == 64 ? 2 : 1;
+   if (def->bit_size == 16 && panvk_v9_pilot_halves()) {
+      /* Pairs stay in one word, an instruction reads them at once */
+      *size = def->num_components;
+      *align = def->num_components > 1 ? 2 : 1;
+   } else {
+      *size =
+         2 * DIV_ROUND_UP(def->num_components * MAX2(def->bit_size, 8), 32);
+      *align = def->bit_size == 64 ? 4 : 2;
+   }
    *class = nir_preamble_class_general;
 }
 
@@ -2765,7 +2924,7 @@ panvk_v9_pilot_def_size(nir_def *def, unsigned *size, unsigned *align,
 #define PANVK_V9_PILOT_UBO_COST 2.0f
 
 static float
-panvk_v9_pilot_instr_cost(nir_instr *instr, UNUSED const void *data)
+panvk_v9_pilot_instr_cost(nir_instr *instr, const void *data)
 {
    if (instr->type == nir_instr_type_intrinsic) {
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -2792,9 +2951,12 @@ panvk_v9_pilot_instr_cost(nir_instr *instr, UNUSED const void *data)
    case nir_op_fneg:
    case nir_op_fabs:
    case nir_op_f2f32:
+   case nir_op_b2b32:
+      return 0.0f;
    case nir_op_f2f16:
    case nir_op_f2fmp:
-      return 0.0f;
+      return panvk_v9_pilot_converts(alu, data) ? 1.0f * alu->def.num_components
+                                                : 0.0f;
    case nir_op_frcp:
    case nir_op_frsq:
    case nir_op_fsqrt:
@@ -2842,7 +3004,7 @@ panvk_v9_pilot_can_move(const nir_instr *instr, UNUSED const void *data)
 }
 
 static bool
-panvk_v9_pilot_avoid(const nir_instr *instr, UNUSED const void *data)
+panvk_v9_pilot_avoid(const nir_instr *instr, const void *data)
 {
    const nir_def *def = nir_instr_def((nir_instr *)instr);
 
@@ -2855,7 +3017,8 @@ panvk_v9_pilot_avoid(const nir_instr *instr, UNUSED const void *data)
     * free, and comparing against a rounded constant flips discards. */
    return instr->type == nir_instr_type_alu &&
           (nir_instr_as_alu(instr)->op == nir_op_f2fmp ||
-           nir_instr_as_alu(instr)->op == nir_op_f2f16);
+           nir_instr_as_alu(instr)->op == nir_op_f2f16) &&
+          !panvk_v9_pilot_converts(nir_instr_as_alu(instr), data);
 }
 
 static bool
@@ -2870,7 +3033,7 @@ panvk_v9_lower_load_pilot(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                    nir_load_push_constant(
                       b, intr->def.num_components, intr->def.bit_size,
                       nir_imm_int(b, start * FAU_WORD_SIZE +
-                                        nir_intrinsic_base(intr) * 4)));
+                                        nir_intrinsic_base(intr) * 2)));
    return true;
 }
 
@@ -2893,14 +3056,36 @@ panvk_v9_lower_store_pilot(nir_builder *b, nir_intrinsic_instr *intr,
    b->cursor = nir_before_instr(&intr->instr);
 
    nir_def *value = intr->src[0].ssa;
-   const unsigned n = DIV_ROUND_UP(value->num_components * value->bit_size, 32);
-   if (value->bit_size == 16)
-      value = nir_pad_vector_imm_int(b, value, 0, n * 2);
-   value = nir_extract_bits(b, &value, 1, 0, n, 32);
-
    nir_def *dst = load_sysval(b, graphics, 64, pilot_dst);
-   const uint8_t *word = &layout->word[layout->start +
-                                       nir_intrinsic_base(intr)];
+   const unsigned base = nir_intrinsic_base(intr);
+
+   /* One half of a word, the other one belongs to something else */
+   if (value->bit_size == 16 && (value->num_components & 1) &&
+       panvk_v9_pilot_halves()) {
+      const unsigned last = value->num_components - 1;
+      const unsigned half = base + last;
+
+      nir_store_global(
+         b, nir_channel(b, value, last),
+         nir_iadd_imm(b, dst,
+                      (layout->word[layout->start + half / 2] - layout->start) *
+                            4 +
+                         (half & 1) * 2),
+         .align_mul = 2);
+
+      value = last ? nir_trim_vector(b, value, last) : NULL;
+   }
+
+   const unsigned n =
+      value ? DIV_ROUND_UP(value->num_components * value->bit_size, 32) : 0;
+   if (n) {
+      assert(!(base & 1));
+      if (value->bit_size == 16)
+         value = nir_pad_vector_imm_int(b, value, 0, n * 2);
+      value = nir_extract_bits(b, &value, 1, 0, n, 32);
+   }
+
+   const uint8_t *word = &layout->word[layout->start + base / 2];
 
    for (unsigned i = 0, count; i < n; i += count) {
       for (count = 1; i + count < n && word[i + count] == word[i] + count;)
@@ -2994,10 +3179,135 @@ panvk_v9_count_fau_words(nir_shader *nir, unsigned *fixed, unsigned *ubo)
    free(used);
 }
 
+static bool
+panvk_v9_uniform_src(nir_src *src, void *uniform)
+{
+   return BITSET_TEST((BITSET_WORD *)uniform, src->ssa->index);
+}
+
+/* Whether this selects between values with a boolean */
+static bool
+panvk_v9_is_select(nir_src *use)
+{
+   if (nir_src_is_if(use) || nir_src_use_instr(use)->type != nir_instr_type_alu)
+      return false;
+
+   nir_alu_instr *alu = nir_instr_as_alu(nir_src_use_instr(use));
+   return alu->op == nir_op_bcsel && use == &alu->src[0].src &&
+          (alu->def.bit_size == 16 || alu->def.bit_size == 32);
+}
+
+/* What only depends on uniforms is often a condition: effects that a game turns
+ * on and off. The preamble cannot hold 1-bit values, so give it wider ones, as
+ * r54p1 does. A branch or a select then reads the FAU, without a comparison
+ * before it. Half a word is enough for a branch. A select needs a whole one:
+ * CSEL has no swizzles, and MUX has a quarter of the throughput. */
+static bool
+panvk_v9_widen_uniform_booleans(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_create(impl);
+   bool progress = false;
+
+   nir_index_ssa_defs(impl);
+   BITSET_WORD *uniform = BITSET_CALLOC(impl->ssa_alloc);
+   const unsigned nr_defs = impl->ssa_alloc;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+
+         if (!def || def->index >= nr_defs ||
+             instr->type == nir_instr_type_phi ||
+             !panvk_v9_pilot_can_move(instr, NULL) ||
+             !nir_foreach_src(instr, panvk_v9_uniform_src, uniform))
+            continue;
+
+         BITSET_SET(uniform, def->index);
+      }
+   }
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+
+         nir_def *def = &nir_instr_as_alu(instr)->def;
+         if (def->bit_size != 1 || def->num_components != 1 ||
+             def->index >= nr_defs || !BITSET_TEST(uniform, def->index))
+            continue;
+
+         /* As long as one use needs the comparison nothing is won */
+         bool all = true, any = false, select = false;
+         nir_foreach_use_including_if(use, def) {
+            nir_def *user = nir_src_is_if(use)
+                               ? NULL
+                               : nir_instr_def(nir_src_use_instr(use));
+
+            if (user && user->index < nr_defs &&
+                BITSET_TEST(uniform, user->index))
+               continue;
+
+            any = true;
+            select |= panvk_v9_is_select(use);
+            all &= nir_src_is_if(use) || panvk_v9_is_select(use);
+         }
+
+         if (!any || !all)
+            continue;
+
+         b.cursor = nir_after_instr(instr);
+         nir_def *word = nir_b2b32(&b, def);
+         nir_def *cond = nir_b2b1(&b, select ? word : nir_i2i16(&b, word));
+
+         nir_foreach_use_including_if_safe(use, def) {
+            if (!nir_src_is_if(use)) {
+               nir_instr *user = nir_src_use_instr(use);
+               nir_def *user_def = nir_instr_def(user);
+
+               if (user == nir_def_instr(word) ||
+                   (user_def && user_def->index < nr_defs &&
+                    BITSET_TEST(uniform, user_def->index)))
+                  continue;
+            }
+
+            nir_src_rewrite(use, cond);
+         }
+
+         progress = true;
+      }
+   }
+
+   free(uniform);
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+/* Those that did not move are plain comparisons again, and so are those in the
+ * pilot itself. nir cannot fold a 16-bit boolean that turns out constant. */
+static bool
+panvk_v9_drop_wide_boolean(nir_builder *b, nir_alu_instr *alu,
+                           UNUSED void *data)
+{
+   if (alu->op != nir_op_b2b1)
+      return false;
+
+   nir_alu_instr *word = nir_src_as_alu(alu->src[0].src);
+   if (word && (word->op == nir_op_i2i16 || word->op == nir_op_u2u16))
+      word = nir_src_as_alu(word->src[0].src);
+
+   if (!word || word->op != nir_op_b2b32 ||
+       nir_src_bit_size(word->src[0].src) != 1)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def_replace(&alu->def, nir_ssa_for_alu_src(b, word, 0));
+   return true;
+}
+
 /* Move what only depends on uniforms into nir's preamble. Returns the FAU words
  * the results take, 0 if there is no preamble. */
 static unsigned
-panvk_v9_split_pilot(nir_shader *nir)
+panvk_v9_move_to_pilot(nir_shader *nir)
 {
    unsigned fixed, ubo;
    panvk_v9_count_fau_words(nir, &fixed, &ubo);
@@ -3007,23 +3317,27 @@ panvk_v9_split_pilot(nir_shader *nir)
 
    const unsigned room = 2 * FAU_WORD_COUNT - fixed;
    nir_shader *backup = nir_shader_clone(NULL, nir);
-   unsigned storage = 1024;
+   unsigned storage = 1024; /* words */
 
    while (true) {
+      struct set *compared = panvk_v9_find_compared(nir);
       const nir_opt_preamble_options options = {
          .drawid_uniform = false,
          .subgroup_size_uniform = false,
          .def_size = panvk_v9_pilot_def_size,
-         .preamble_storage_size[nir_preamble_class_general] = storage,
+         .preamble_storage_size[nir_preamble_class_general] = 2 * storage,
          .instr_cost_cb = panvk_v9_pilot_instr_cost,
          .rewrite_cost_cb = panvk_v9_pilot_rewrite_cost,
          .avoid_instr_cb = panvk_v9_pilot_avoid,
          .can_move_cb = panvk_v9_pilot_can_move,
+         .cb_data = compared,
       };
       unsigned size[nir_preamble_num_classes] = {0};
 
       NIR_PASS(_, nir, nir_opt_preamble, &options, size);
-      const unsigned words = size[nir_preamble_class_general];
+      _mesa_set_destroy(compared, NULL);
+      const unsigned words =
+         DIV_ROUND_UP(size[nir_preamble_class_general], 2);
 
       if (!nir_shader_get_entrypoint(nir)->preamble) {
          ralloc_free(backup);
@@ -3051,6 +3365,35 @@ panvk_v9_split_pilot(nir_shader *nir)
        * room for those, and a little for constants. */
       storage = ROUND_DOWN_TO(room - MIN2(ubo + 8, room / 2), 2);
    }
+}
+
+/* lean: without the steps that can take registers */
+static unsigned
+panvk_v9_split_pilot(nir_shader *nir, bool lean)
+{
+   if (lean)
+      return panvk_v9_move_to_pilot(nir);
+
+   /* (texture * uniform) * constant: group what only depends on uniforms, the
+    * pilot takes the product. PANVK_V9_NO_REASSOC=1 turns it off (control). */
+   if (!pan_env_flag("PANVK_V9_NO_REASSOC"))
+      NIR_PASS(_, nir, nir_opt_reassociate_loop,
+               nir_reassociate_scalar_float_math);
+
+   /* PANVK_V9_NO_PILOT_BOOLEANS=1 leaves the comparisons where they are
+    * (control) */
+   if (panvk_v9_pilot_halves() && !pan_env_flag("PANVK_V9_NO_PILOT_BOOLEANS"))
+      NIR_PASS(_, nir, panvk_v9_widen_uniform_booleans);
+
+   const unsigned words = panvk_v9_move_to_pilot(nir);
+
+   bool left = false;
+   NIR_PASS(left, nir, nir_shader_alu_pass, panvk_v9_drop_wide_boolean,
+            nir_metadata_control_flow, NULL);
+   if (left)
+      NIR_PASS(_, nir, nir_opt_dce);
+
+   return words;
 }
 #endif
 
@@ -3093,9 +3436,132 @@ panvk_compile_binary(struct panvk_device *dev, nir_shader *nir,
    return VK_SUCCESS;
 }
 
+#if PAN_ARCH == 9
+static VkResult
+panvk_v9_compile_main(struct panvk_device *dev, nir_shader *nir,
+                      struct pan_compile_inputs *input,
+                      struct panvk_shader_desc_info *desc_info,
+                      struct panvk_shader_variant *shader, bool lean,
+                      nir_shader **pilot_nir)
+{
+   unsigned pilot_words = 0;
+
+   *pilot_nir = NULL;
+   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+       !pan_env_flag("PANVK_V9_NO_PILOT")) {
+      pilot_words = panvk_v9_split_pilot(nir, lean);
+      if (pilot_words)
+         *pilot_nir = panvk_v9_extract_pilot(nir);
+   }
+
+   lower_load_push_consts(nir, shader);
+   if (*pilot_nir) {
+      shader->fau.pilot_start = shader->fau.total_count;
+      shader->fau.pilot_count = pilot_words;
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, panvk_v9_lower_load_pilot,
+               nir_metadata_control_flow, &shader->fau.pilot_start);
+      shader->fau.total_count += DIV_ROUND_UP(pilot_words, 2);
+
+      /* The pilot can write its results in any order. PANVK_V9_NO_PILOT_ORDER=1
+       * leaves them as they are (control). */
+      input->fau.movable.start = shader->fau.pilot_start * 2;
+      input->fau.movable.end = input->fau.movable.start;
+      if (!pan_env_flag("PANVK_V9_NO_PILOT_ORDER"))
+         input->fau.movable.end += pilot_words;
+   }
+   panvk_v9_push_ubo(nir, desc_info, shader, false);
+
+   return panvk_compile_binary(dev, nir, *input, shader);
+}
+
+/* A shader that wanted more registers than this at first does not get below 33
+ * without the steps in question: of 632 shaders of a game 38 did, 37 was the
+ * highest of them. Do not compile it again for nothing. */
+#define PANVK_V9_LEAN_MAX_DEMAND 38
+
+/* Fewer instructions can take more registers, and with more than 32 of them a
+ * shader has half the threads. That costs more than the instructions are worth,
+ * so see if it can keep them without the steps in question.
+ * PANVK_V9_NO_LEAN_RETRY=1 takes the first result (control). */
+static VkResult
+panvk_v9_compile_with_pilot(struct panvk_device *dev, nir_shader *nir,
+                            struct pan_compile_inputs *input,
+                            struct panvk_shader_desc_info *desc_info,
+                            struct panvk_shader_variant *shader,
+                            nir_shader **pilot_nir)
+{
+   const bool may_retry = nir->info.stage == MESA_SHADER_FRAGMENT &&
+                          !pan_env_flag("PANVK_V9_NO_PILOT") &&
+                          !pan_env_flag("PANVK_V9_NO_LEAN_RETRY");
+   nir_shader *lean_nir = may_retry ? nir_shader_clone(NULL, nir) : NULL;
+   struct panvk_shader_variant lean = *shader;
+   struct pan_compile_inputs lean_input = *input;
+   unsigned demand = 0;
+
+   input->register_demand = &demand;
+   VkResult result = panvk_v9_compile_main(dev, nir, input, desc_info, shader,
+                                           false, pilot_nir);
+   input->register_demand = NULL;
+
+   if (result != VK_SUCCESS || !lean_nir || shader->info.work_reg_count <= 32 ||
+       demand > PANVK_V9_LEAN_MAX_DEMAND) {
+      ralloc_free(lean_nir);
+      return result;
+   }
+
+   nir_shader *lean_pilot = NULL;
+   lean_input.full_threads_only = true;
+   const bool better =
+      panvk_v9_compile_main(dev, lean_nir, &lean_input, desc_info, &lean, true,
+                            &lean_pilot) == VK_SUCCESS &&
+      lean.info.work_reg_count <= 32;
+
+   if (better) {
+      SWAP(*shader, lean);
+      SWAP(*pilot_nir, lean_pilot);
+      *input = lean_input;
+      /* The caller compiles the pilot with these */
+      input->full_threads_only = false;
+      nir_shader_replace(nir, lean_nir);
+   } else {
+      ralloc_free(lean_nir);
+   }
+
+   /* For the tools that count shaders: two were compiled, one is used. A
+    * stopped one has no statistics. */
+   if (getenv("BIFROST_MESA_DEBUG"))
+      fprintf(stderr, "lean variant %s\n",
+              better ? "used" : lean.bin_ptr ? "dropped" : "stopped");
+
+   free((void *)lean.bin_ptr);
+   ralloc_free(lean_pilot);
+   return VK_SUCCESS;
+}
+#endif
+
+#if PAN_ARCH == 9
+static bool
+panvk_nir_reads_images(const nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex)
+               return true;
+            if (instr->type == nir_instr_type_intrinsic &&
+                strstr(nir_intrinsic_infos[nir_instr_as_intrinsic(instr)
+                                              ->intrinsic].name, "image"))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+#endif
+
 static VkResult
 panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
-                  VkShaderCreateFlagsEXT shader_flags,
+                  VkShaderCreateFlagsMESA internal_flags,
                   const struct pan_compile_inputs *compile_input,
                   const struct vk_graphics_pipeline_state *state,
                   const uint32_t *noperspective_varyings,
@@ -3103,12 +3569,29 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
                   struct panvk_shader_variant *shader)
 {
    const bool dump_asm =
-      shader_flags & VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
+      internal_flags & VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
 
    /* We're going to modify this so make our own copy to be nicer to callers */
    struct pan_compile_inputs input = *compile_input;
 
+#if PAN_ARCH == 9
+   shader->fau.reads_images = panvk_nir_reads_images(nir);
+#endif
+
    bool allow_merging_workgroups = panvk_can_merge_workgroups(nir);
+#if PAN_ARCH == 9
+   /* Explicit IO puts the descriptor and the byte offset in the same
+    * vector. Propagate the descriptor channels before divergence analysis
+    * so a varying offset does not force a uniform handle into a waterfall.
+    * Separate waterfalls hide adjacent accesses from memory vectorization.
+    */
+   if (allow_merging_workgroups && nir->info.stage == MESA_SHADER_COMPUTE &&
+       nir->info.num_ssbos && !pan_env_flag("PANVK_V9_NO_FOLD_BUF_IDX")) {
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+#endif
    panvk_lower_non_uniform(nir, allow_merging_workgroups);
 #if PAN_ARCH == 9
    /* EXPERIMENTAL, opt-in: emulated sampler min/max reduction and cubic
@@ -3151,37 +3634,9 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
 
 #if PAN_ARCH == 9
    nir_shader *pilot_nir = NULL;
-   unsigned pilot_words = 0;
-   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
-       !pan_env_flag("PANVK_V9_NO_PILOT")) {
-      pilot_words = panvk_v9_split_pilot(nir);
-      if (pilot_words)
-         pilot_nir = panvk_v9_extract_pilot(nir);
-   }
-#endif
+   VkResult result = panvk_v9_compile_with_pilot(dev, nir, &input, desc_info,
+                                                 shader, &pilot_nir);
 
-   lower_load_push_consts(nir, shader);
-#if PAN_ARCH == 9
-   if (pilot_nir) {
-      shader->fau.pilot_start = shader->fau.total_count;
-      shader->fau.pilot_count = pilot_words;
-      NIR_PASS(_, nir, nir_shader_intrinsics_pass, panvk_v9_lower_load_pilot,
-               nir_metadata_control_flow, &shader->fau.pilot_start);
-      shader->fau.total_count += DIV_ROUND_UP(pilot_words, 2);
-
-      /* The pilot can write its results in any order. PANVK_V9_NO_PILOT_ORDER=1
-       * leaves them as they are (control). */
-      input.fau.movable.start = shader->fau.pilot_start * 2;
-      input.fau.movable.end = input.fau.movable.start;
-      if (!pan_env_flag("PANVK_V9_NO_PILOT_ORDER"))
-         input.fau.movable.end += pilot_words;
-   }
-   panvk_v9_push_ubo(nir, desc_info, shader, false);
-#endif
-
-   VkResult result = panvk_compile_binary(dev, nir, input, shader);
-
-#if PAN_ARCH == 9
    if (pilot_nir && result == VK_SUCCESS) {
       struct panvk_v9_pilot_layout layout = {
          .start = input.fau.movable.start,
@@ -3208,6 +3663,9 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
       pilot->cs.local_size = (struct pan_compute_dim){1, 1, 1};
    }
    ralloc_free(pilot_nir);
+#else
+   lower_load_push_consts(nir, shader);
+   VkResult result = panvk_compile_binary(dev, nir, input, shader);
 #endif
 
    if (result != VK_SUCCESS)
@@ -3412,10 +3870,15 @@ panvk_shader_upload(struct panvk_device *dev,
             cfg.vertex_warp_limit = MALI_WARP_LIMIT_HALF;
 #endif
 
+#if PAN_ARCH >= 15
+         cfg.register_count = pan_register_count(shader->info.work_reg_count);
+         cfg.preload.r0_r15 = shader->info.preload;
+#else
          cfg.register_allocation =
             pan_register_allocation(shader->info.work_reg_count);
-         cfg.binary = panvk_shader_variant_get_dev_addr(shader);
          cfg.preload.r48_r63 = (shader->info.preload >> 48);
+#endif
+         cfg.binary = panvk_shader_variant_get_dev_addr(shader);
          cfg.flush_to_zero_mode = shader_ftz_mode(shader);
 
          if (cfg.stage == MALI_SHADER_STAGE_FRAGMENT)
@@ -3431,10 +3894,15 @@ panvk_shader_upload(struct panvk_device *dev,
       panvk_priv_mem_write_desc(shader->spds.all_points, 0, SHADER_PROGRAM,
                                 cfg) {
          cfg.stage = pan_shader_stage(&shader->info);
+#if PAN_ARCH >= 15
+         cfg.register_count = pan_register_count(shader->info.work_reg_count);
+         cfg.preload.r0_r15 = shader->info.preload;
+#else
          cfg.register_allocation =
             pan_register_allocation(shader->info.work_reg_count);
-         cfg.binary = panvk_shader_variant_get_dev_addr(shader);
          cfg.preload.r48_r63 = (shader->info.preload >> 48);
+#endif
+         cfg.binary = panvk_shader_variant_get_dev_addr(shader);
          cfg.flush_to_zero_mode = shader_ftz_mode(shader);
       }
 
@@ -3446,11 +3914,16 @@ panvk_shader_upload(struct panvk_device *dev,
       panvk_priv_mem_write_desc(shader->spds.all_triangles, 0, SHADER_PROGRAM,
                                 cfg) {
          cfg.stage = pan_shader_stage(&shader->info);
+#if PAN_ARCH >= 15
+         cfg.register_count = pan_register_count(shader->info.work_reg_count);
+         cfg.preload.r0_r15 = shader->info.preload;
+#else
          cfg.register_allocation =
             pan_register_allocation(shader->info.work_reg_count);
+         cfg.preload.r48_r63 = (shader->info.preload >> 48);
+#endif
          cfg.binary = panvk_shader_variant_get_dev_addr(shader) +
                       shader->info.vs.no_psiz_offset;
-         cfg.preload.r48_r63 = (shader->info.preload >> 48);
          cfg.flush_to_zero_mode = shader_ftz_mode(shader);
       }
 #else
@@ -3832,7 +4305,6 @@ panvk_compile_shader(struct panvk_device *dev,
             NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
                      nir_shader_get_entrypoint(nir), nir_var_shader_out);
             NIR_PASS(_, nir, nir_lower_global_vars_to_local);
-            NIR_PASS(_, nir, nir_split_var_copies);
          }
 #endif
 
@@ -3955,7 +4427,7 @@ panvk_compile_shader(struct panvk_device *dev,
 
          variant->own_bin = true;
 
-         result = panvk_compile_nir(dev, nir, info->flags, &inputs, state,
+         result = panvk_compile_nir(dev, nir, info->internal_flags, &inputs, state,
                                     noperspective_varyings,
                                     &shader->desc_info, variant);
 
@@ -4017,7 +4489,7 @@ panvk_compile_shader(struct panvk_device *dev,
                       info->robustness, state, &shader->desc_info);
 
       variant->own_bin = true;
-      result = panvk_compile_nir(dev, nir, info->flags, &inputs, state,
+      result = panvk_compile_nir(dev, nir, info->internal_flags, &inputs, state,
                                  noperspective_varyings,
                                  &shader->desc_info, variant);
       if (result != VK_SUCCESS) {
@@ -4080,7 +4552,7 @@ panvk_compile_shader(struct panvk_device *dev,
 
          inputs.varying_layout = NULL;
          sw_variant->own_bin = true;
-         result = panvk_compile_nir(dev, sw, info->flags, &inputs, state,
+         result = panvk_compile_nir(dev, sw, info->internal_flags, &inputs, state,
                                     noperspective_varyings,
                                     &shader->desc_info, sw_variant);
          ralloc_free(sw);
@@ -4137,7 +4609,7 @@ panvk_compile_shader(struct panvk_device *dev,
 
          inputs.varying_layout = NULL;
          xfb_variant->own_bin = true;
-         result = panvk_compile_nir(dev, xfb, info->flags, &inputs, state,
+         result = panvk_compile_nir(dev, xfb, info->internal_flags, &inputs, state,
                                     noperspective_varyings,
                                     &shader->desc_info, xfb_variant);
          ralloc_free(xfb);
@@ -4184,7 +4656,7 @@ panvk_compile_shader(struct panvk_device *dev,
       inputs.varying_layout = &varying_layout;
 
       variant->own_bin = true;
-      result = panvk_compile_nir(dev, nir, info->flags, &inputs, state,
+      result = panvk_compile_nir(dev, nir, info->internal_flags, &inputs, state,
                                  noperspective_varyings,
                                  &shader->desc_info, variant);
       if (result != VK_SUCCESS) {
@@ -4328,7 +4800,7 @@ panvk_compile_shader(struct panvk_device *dev,
          }
 
          variant->own_bin = true;
-         result = panvk_compile_nir(dev, pnir, info->flags, &inputs, state,
+         result = panvk_compile_nir(dev, pnir, info->internal_flags, &inputs, state,
                                     hw ? noperspective_varyings : NULL,
                                     desc_info, variant);
          if (pnir != nir)
@@ -4402,8 +4874,11 @@ panvk_compile_shader(struct panvk_device *dev,
        * to a driver-provided FAU instead of using the blend descriptors
        * uploaded by the hardware.  See panvk_vX_blend.c for details.
        */
-      NIR_PASS(_, nir, pan_nir_lower_fs_outputs, false, PAN_ARCH, inputs.model,
-               0 /* fragcolor_nr_cbufs */);
+      NIR_PASS(_, nir, pan_nir_lower_fs_outputs, false,
+               panvk_no_alpha_to_coverage(state) && !early_coverage &&
+                  !depth_bounds && !variant->fs.tile_image_z_read &&
+                  !variant->fs.tile_image_s_read,
+               PAN_ARCH, inputs.model, 0 /* fragcolor_nr_cbufs */);
 
 #if PAN_ARCH == 9
       variant->fs.early_zs_probe = early_coverage != NULL;
@@ -4414,7 +4889,7 @@ panvk_compile_shader(struct panvk_device *dev,
 
       variant->own_bin = true;
 
-      result = panvk_compile_nir(dev, nir, info->flags, &inputs, state,
+      result = panvk_compile_nir(dev, nir, info->internal_flags, &inputs, state,
                                  noperspective_varyings,
                                  &shader->desc_info, variant);
       if (result != VK_SUCCESS) {
@@ -4482,7 +4957,7 @@ panvk_compile_shader(struct panvk_device *dev,
 
       variant->own_bin = true;
 
-      result = panvk_compile_nir(dev, nir, info->flags, &inputs, state,
+      result = panvk_compile_nir(dev, nir, info->internal_flags, &inputs, state,
                                  noperspective_varyings,
                                  &shader->desc_info, variant);
       if (result != VK_SUCCESS) {
@@ -4606,7 +5081,6 @@ panvk_compile_shader(struct panvk_device *dev,
             NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
                      nir_shader_get_entrypoint(nir), nir_var_shader_out);
             NIR_PASS(_, nir, nir_lower_global_vars_to_local);
-            NIR_PASS(_, nir, nir_split_var_copies);
          }
 #endif
 
@@ -4643,7 +5117,7 @@ panvk_compile_shader(struct panvk_device *dev,
 
          variant->own_bin = true;
 
-         result = panvk_compile_nir(dev, nir, info->flags, &variant_inputs,
+         result = panvk_compile_nir(dev, nir, info->internal_flags, &variant_inputs,
                                     state, noperspective_varyings,
                                     &shader->desc_info, variant);
 
@@ -4726,7 +5200,7 @@ panvk_compile_shader(struct panvk_device *dev,
             variant_inputs.varying_layout = &varying_layout;
          }
 
-         result = panvk_compile_nir(dev, nir, info->flags,
+         result = panvk_compile_nir(dev, nir, info->internal_flags,
                                     &variant_inputs, state,
                                     noperspective_varyings, &shader->desc_info,
                                     variant);
@@ -4793,13 +5267,13 @@ panvk_compile_shader(struct panvk_device *dev,
        * to a driver-provided FAU instead of using the blend descriptors
        * uploaded by the hardware.  See panvk_vX_blend.c for details.
        */
-      NIR_PASS(_, nir, pan_nir_lower_fs_outputs, false, PAN_ARCH, inputs.model,
-               0 /* fragcolor_nr_cbufs */);
+      NIR_PASS(_, nir, pan_nir_lower_fs_outputs, false, false, PAN_ARCH,
+               inputs.model, 0 /* fragcolor_nr_cbufs */);
 
       variant->own_bin = true;
 
-      result = panvk_compile_nir(dev, nir, info->flags, &inputs, state,
-                                 noperspective_varyings,
+      result = panvk_compile_nir(dev, nir, info->internal_flags,
+                                 &inputs, state, noperspective_varyings,
                                  &shader->desc_info, variant);
       if (result != VK_SUCCESS) {
          panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
@@ -4829,8 +5303,8 @@ panvk_compile_shader(struct panvk_device *dev,
                       info->robustness, state, &shader->desc_info);
       variant->own_bin = true;
 
-      result = panvk_compile_nir(dev, nir, info->flags, &inputs, state,
-                                 noperspective_varyings,
+      result = panvk_compile_nir(dev, nir, info->internal_flags,
+                                 &inputs, state, noperspective_varyings,
                                  &shader->desc_info, variant);
       if (result != VK_SUCCESS) {
          panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);

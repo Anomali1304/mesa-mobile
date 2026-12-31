@@ -136,6 +136,7 @@ enum etna_uniform_contents {
    ETNA_UNIFORM_SAMPLER_LOD_MIN,
    ETNA_UNIFORM_SAMPLER_LOD_MAX,
    ETNA_UNIFORM_SAMPLER_LOD_BIAS,
+   ETNA_UNIFORM_SAMPLER_BORDER_DEPTH,
    ETNA_UNIFORM_UBO_ADDR,
    ETNA_UNIFORM_CONSTANT_DATA_ADDR,
    ETNA_UNIFORM_XFB_ADDR,
@@ -316,6 +317,12 @@ static inline bool
 etna_framebuffer_rt_use_ts(const struct etna_context *ctx, unsigned i)
 {
    return ctx->framebuffer_s.rt_ts_mask & BITFIELD_BIT(i);
+}
+
+static inline bool
+etna_framebuffer_use_ts(const struct etna_context *ctx)
+{
+   return ctx->framebuffer_s.rt_ts_mask || ctx->framebuffer.TS_DEPTH_STATUS_BASE.bo;
 }
 
 static inline bool

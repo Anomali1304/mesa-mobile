@@ -19,7 +19,7 @@ movi_promotable(const jay_shader *shader, const jay_inst *I)
    return shader->devinfo->ver >= 20 &&
           I->type == JAY_TYPE_U32 &&
           I->src[0].file == GPR &&
-          jay_num_values(I->src[0]) == 1 &&
+          jay_num_regs(I->src[0]) == 2 &&
           !jay_is_uniform(I->src[1]) &&
           I->dst.file == GPR &&
           jay_def_stride(shader, I->dst) == JAY_STRIDE_4 &&
@@ -52,12 +52,19 @@ operand_width(const jay_shader *shader, jay_def def, enum jay_type type)
 static unsigned
 max_simd_width(const jay_shader *shader, const jay_inst *I)
 {
-   /* Only certain "complex" quad swizzles require splitting down to SIMD4 */
-   if (I->op == JAY_OPCODE_QUAD_SWIZZLE &&
-       (jay_quad_swizzle_swizzle(I) == JAY_QUAD_SWIZZLE_XYXY ||
-        jay_quad_swizzle_swizzle(I) == JAY_QUAD_SWIZZLE_ZWZW)) {
-      return 4;
+   /* Quad swaps take either 2 or 4 instructions depending on the direction */
+   if (I->op == JAY_OPCODE_QUAD_SWAP) {
+      unsigned base = jay_simd_width_logical(shader, I);
+      unsigned splits =
+         (jay_quad_swap_direction(I) == JAY_QUAD_SWAP_HORIZONTAL) ? 2 : 4;
+
+      return base / splits;
+   } else if (I->op == JAY_OPCODE_INTERLEAVE) {
+      return jay_simd_width_logical(shader, I) / 2;
    }
+
+   if (I->op == JAY_OPCODE_SLICE_VNNI && jay_slice_vnni_from_vnni(I))
+      return jay_slice_vnni_cluster_size(I);
 
    unsigned grf_simd = shader->devinfo->ver >= 20 ? 16 : 8;
 
@@ -65,6 +72,8 @@ max_simd_width(const jay_shader *shader, const jay_inst *I)
    if (I->op == JAY_OPCODE_DESWIZZLE_ODD ||
        I->op == JAY_OPCODE_MUL_32 ||
        I->op == JAY_OPCODE_ZIP ||
+       I->op == JAY_OPCODE_SHUFFLE_UP ||
+       I->op == JAY_OPCODE_SHUFFLE_DOWN ||
        jay_clobbers_address_reg(I)) {
       return grf_simd;
    }
@@ -147,15 +156,16 @@ pass(jay_function *func)
 
             if (I->op == JAY_OPCODE_SEND) {
                if (jay_send_sfid(I) == GEN_SFID_RENDER_CACHE) {
-                  clone->src[0] = jay_imm(jay_as_uint(clone->src[0]) | 0x800);
+                  uint32_t desc_imm = jay_send_desc_imm(clone);
+                  jay_set_send_desc_imm(clone, desc_imm | 0x800);
                } else if (jay_send_sfid(I) == GEN_SFID_RAY_TRACE_ACCELERATOR) {
-                  assert(clone->src[2].file == UGPR);
-                  jay_def global_lo = jay_bare_reg(UGPR, 32, clone->src[2].reg);
+                  assert(clone->src[3].file == UGPR);
+                  jay_def global_lo = jay_bare_reg(UGPR, 32, clone->src[3].reg);
                   signed offset_B = align(BRW_RT_DISPATCH_GLOBALS_SIZE, 64);
 
-                  assert(clone->src[2].reg != clone->dst.reg &&
+                  assert(clone->src[3].reg != clone->dst.reg &&
                          "must not be tied");
-                  assert(clone->src[2].file != clone->src[3].file &&
+                  assert(clone->src[3].file != clone->src[4].file &&
                          "header + payload");
 
                   b.cursor = jay_before_inst(clone);
@@ -183,6 +193,7 @@ pass(jay_function *func)
       b.cursor = jay_after_inst(I);
 
       if (I->op == JAY_OPCODE_MUL_32) {
+         assert(func->shader->devinfo->ver < 35);
          jay_def acc = jay_bare_reg(ACCUM, 32, 0);
 
          jay_inst *mac =
@@ -202,18 +213,21 @@ pass(jay_function *func)
          I->op = JAY_OPCODE_MUL_32_PART;
       } else if (I->op == JAY_OPCODE_SHUFFLE) {
          /* Use a dedicated address register for 1x1 indirects to avoid
-          * interfering with a0.0 and a0.2 users. This affects UGPR spilling.
+          * interfering with other existing users (see jay_address_subreg).
+          * This affects UGPR spilling.
           */
          bool VxH = !jay_is_uniform(I->src[1]);
          bool use_movi = movi_promotable(func->shader, I);
          unsigned nr = VxH ? jay_simd_width_physical(func->shader, I) : 1;
-         unsigned addr = VxH ? 0 : 4;
+         unsigned addr = VxH ? 0 : JAY_ADDR_SHUFFLE_1X1;
 
-         jay_def a0 = jay_bare_regs(J_ADDRESS, 32, addr, DIV_ROUND_UP(nr, 2));
+         jay_def a0 = jay_bare_regs(J_ADDRESS, 16, addr, nr);
+         assert(jay_num_regs(I->src[1]) == 1);
 
          b.cursor = jay_before_inst(I);
 
          if (use_movi) {
+            assert(!jay_shuffle_lane_stride(I));
             /* Writes to the address register are uniform, so this AND is
              * NoMask and covers disabled channels too.
              */
@@ -252,19 +266,47 @@ pass(jay_function *func)
 
                I->simd_split += extra;
                I->simd_offs *= pieces;
-               I->src[1] = jay_bare_regs(J_ADDRESS, 32, addr, movi_width / 2);
+               I->src[1] = jay_bare_regs(J_ADDRESS, 16, addr, movi_width);
             }
          } else {
-            unsigned offset_B = jay_reg_offset_B(func->shader, I->src[0]);
+            unsigned offset_B = jay_reg_offset_B(func->shader, I, 0);
+            bool lane_stride = jay_shuffle_lane_stride(I);
 
-            jay_inst *add = jay_ADD(&b, JAY_TYPE_U16, a0, I->src[1], offset_B);
+            if (lane_stride) {
+               offset_B += I->simd_offs *
+                           jay_simd_width_physical(func->shader, I) * 4;
+            }
+
+            jay_inst *add;
+            if (jay_is_imm(I->src[1])) {
+               /* Fold now to avoid two immediates. */
+               add = jay_MOV(&b, a0,
+                             (offset_B + jay_as_uint(I->src[1])) & 0xffffu);
+               add->type = JAY_TYPE_U16;
+            } else {
+               add = jay_ADD(&b, JAY_TYPE_U16, a0, I->src[1], offset_B);
+            }
             add->uniform = !VxH;
-            add->simd_split = I->simd_split;
-            add->simd_offs = I->simd_offs;
+            if (VxH) {
+               add->simd_split = I->simd_split;
+               add->simd_offs = I->simd_offs;
+            }
 
+            static_assert(sizeof(jay_shuffle_info) >=
+                          sizeof(jay_mov_indirect_info));
             I->op = JAY_OPCODE_MOV_INDIRECT;
             I->src[1] = a0;
+            jay_set_mov_indirect_lane_stride(I, lane_stride);
          }
+      } else if (I->op == JAY_OPCODE_SLICE_VNNI) {
+         /* Each expanded instruction only reads src[index]; clear the unused
+          * source to avoid false scheduling and scoreboard dependencies.
+          */
+         jay_inst *clone = jay_clone_inst(&b, I, I->num_srcs);
+         jay_set_slice_vnni_index(clone, 1);
+         clone->src[0] = jay_null();
+         jay_builder_insert(&b, clone);
+         I->src[1] = jay_null();
       } else if (I->op == JAY_OPCODE_SLICE_REPACK) {
          b.cursor = jay_after_inst(I);
          for (unsigned i = 1; i < (1 << jay_slice_repack_factor_log2(I)); ++i) {

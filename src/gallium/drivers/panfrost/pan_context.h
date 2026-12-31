@@ -240,6 +240,7 @@ struct panfrost_context {
    struct pan_mod_convert_shaders mod_convert_shaders;
 
    struct panfrost_blend_state *blend;
+   bool alpha_to_coverage; /* of blend, see panfrost_fs_key */
 
    /* On Valhall, does the current blend state use a blend shader for any
     * output? We need this information in a hot path to decide if
@@ -479,6 +480,10 @@ struct panfrost_fs_key {
    uint8_t clip_plane_enable;
 
    bool line_smooth;
+
+   /* Only set for shaders that discard: those do the coverage test early
+    * unless it needs the alpha of the colour. */
+   bool alpha_to_coverage;
 
    /* The VS varying layout determines how the FS is compiled (LD_VAR vs
     * LD_VAR_BUF and byte offsets). Include the full layout in the key so

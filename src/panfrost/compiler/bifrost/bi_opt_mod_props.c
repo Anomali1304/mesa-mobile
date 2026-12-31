@@ -6,6 +6,7 @@
 
 #include "bi_builder.h"
 #include "compiler.h"
+#include "util/half_float.h"
 #include "util/list.h"
 #include "valhall.h"
 
@@ -19,6 +20,14 @@ bi_would_impact_abs(unsigned arch, bi_instr *I, bi_index repl, unsigned s)
 {
    return (arch <= 8) && I->src[1 - s].abs &&
           bi_is_word_equiv(I->src[1 - s], repl);
+}
+
+/* The exponent for a logarithm is that of the magnitude, and the encoding has no
+ * modifiers. r54p1 leaves out the abs here and has it on the FLOGD. */
+static bool
+bi_ignores_sign(unsigned arch, const bi_instr *I)
+{
+   return arch == 9 && I->op == BI_OPCODE_FREXPE_F32 && I->log;
 }
 
 static bool
@@ -43,6 +52,10 @@ bi_takes_fabs(unsigned arch, bi_instr *I, bi_index repl, unsigned s)
    case BI_OPCODE_FLOG_TABLE_F32:
       /* TODO: Need to check mode */
       return false;
+   case BI_OPCODE_FLOGD_F32:
+      return arch == 9 || (bi_get_opcode_props(I)->abs & BITFIELD_BIT(s));
+   case BI_OPCODE_FREXPE_F32:
+      return bi_ignores_sign(arch, I);
    default:
       return bi_get_opcode_props(I)->abs & BITFIELD_BIT(s);
    }
@@ -58,6 +71,7 @@ bi_takes_fneg(unsigned arch, bi_instr *I, unsigned s)
       /* TODO: Bifrost encoding restriction: need to match or lower */
       return arch >= 9;
    case BI_OPCODE_FREXPE_F32:
+      return bi_ignores_sign(arch, I);
    case BI_OPCODE_FREXPE_V2F16:
    case BI_OPCODE_FLOG_TABLE_F32:
       /* TODO: Need to check mode */
@@ -183,8 +197,8 @@ bi_fuse_small_int_to_f32(bi_context *ctx, bi_instr *I, bi_instr *mod)
 }
 
 /*
- * Valhall: the f32 FADD / FMA / FMIN / FMAX sources can widen a 16-bit half
- * (h0 or h1) to f32 for free, so FADD.f32(F16_TO_F32(x.h0), y) needs no
+ * Valhall: the f32 FADD / FMA / FMIN / FMAX and transcendental sources can
+ * widen a 16-bit half (h0 or h1) to f32 for free, so FADD.f32(F16_TO_F32(x.h0), y) needs no
  * separate conversion. Mediump-heavy shaders (Unity's mix half/float)
  * otherwise spend a large share of their FMA-pipe slots on F16_TO_F32.
  */
@@ -201,11 +215,23 @@ bi_takes_f16_widen(const bi_context *ctx, const bi_instr *I, unsigned s)
       return s < 2;
    case BI_OPCODE_FMA_F32:
       return s < 3;
-   case BI_OPCODE_FCMP_OR_F32:
-   case BI_OPCODE_FCMP_AND_F32:
+   /* Still without the third source, va_lower_isel() adds it */
+   case BI_OPCODE_FCMP_F32:
       return s < 2;
    case BI_OPCODE_FROUND_F32:
       return s == 0;
+   /* Becomes an FADD.f32, see bi_lower_opt_instructions() */
+   case BI_OPCODE_FCLAMP_F32:
+      return ctx->arch == 9 && s == 0;
+   /* The three instructions of a logarithm read the same value, and divisions
+    * and square roots are often mediump as well */
+   case BI_OPCODE_FREXPE_F32:
+   case BI_OPCODE_FLOGD_F32:
+   case BI_OPCODE_FRCP_F32:
+   case BI_OPCODE_FRSQ_F32:
+      return ctx->arch == 9 && s == 0;
+   case BI_OPCODE_FADD_LSCALE_F32:
+      return ctx->arch == 9 && s < 2;
    default:
       return false;
    }
@@ -229,14 +255,84 @@ bi_fuse_f16_to_f32(bi_context *ctx, bi_instr *I, unsigned s, bi_instr *mod)
    if (!bi_is_ssa(x) && !fau_unif)
       return;
 
-   if (x.abs || x.neg ||
-       (x.swizzle != BI_SWIZZLE_H0 && x.swizzle != BI_SWIZZLE_H1))
+   if (x.swizzle != BI_SWIZZLE_H0 && x.swizzle != BI_SWIZZLE_H1)
       return;
 
-   /* Keep the consumer's own modifiers, take the half from the conversion. */
-   x.abs = I->src[s].abs;
-   x.neg = I->src[s].neg;
-   I->src[s] = x;
+   if ((x.abs || x.neg) &&
+       (ctx->arch != 9 || (x.abs && !bi_takes_fabs(ctx->arch, I, x, s)) ||
+        (x.neg && !bi_takes_fneg(ctx->arch, I, s))))
+      return;
+
+   /* The consumer's own modifiers apply to those of the conversion. */
+   I->src[s] = bi_compose_float_index(I->src[s], x);
+}
+
+/* FADD.f32(FABSNEG.v2f16(x).h0, y) -> FADD.f32(-x.h0, y). The sizes differ, so
+ * the usual path below does not see it. Without this the 16-bit negation of a
+ * value used in 32-bit math is an instruction of its own. */
+static void
+bi_fuse_fabsneg_widen(bi_context *ctx, bi_instr *I, unsigned s, bi_instr *mod)
+{
+   if (mod->op != BI_OPCODE_FABSNEG_V2F16 || !bi_takes_f16_widen(ctx, I, s) ||
+       (I->src[s].swizzle != BI_SWIZZLE_H00 &&
+        I->src[s].swizzle != BI_SWIZZLE_H11))
+      return;
+
+   const bi_index x = mod->src[0];
+   const bool uniform = x.type == BI_INDEX_FAU && (x.value & BIR_FAU_UNIFORM);
+
+   if ((!bi_is_ssa(x) && !uniform) || x.swizzle > BI_SWIZZLE_H11 ||
+       (x.abs && !bi_takes_fabs(ctx->arch, I, x, s)) ||
+       (x.neg && !bi_takes_fneg(ctx->arch, I, s)))
+      return;
+
+   I->src[s] = bi_compose_float_index(I->src[s], x);
+}
+
+/* S16_TO_S32(FCMP.v2f16(a, b)) -> FCMP.f32(a.h0, b.h0): a comparison of halves
+ * whose result is needed in 32 bits. */
+static bool
+bi_fuse_widened_fcmp(bi_context *ctx, bi_instr *I, const bi_instr *cmp)
+{
+   if (ctx->arch != 9 || I->op != BI_OPCODE_S16_TO_S32 ||
+       cmp->op != BI_OPCODE_FCMP_V2F16 ||
+       cmp->result_type != BI_RESULT_TYPE_M1 ||
+       (I->src[0].swizzle != BI_SWIZZLE_H00 &&
+        I->src[0].swizzle != BI_SWIZZLE_H11))
+      return false;
+
+   bi_index srcs[2];
+
+   for (unsigned s = 0; s < 2; ++s) {
+      srcs[s] = cmp->src[s];
+
+      if (srcs[s].type == BI_INDEX_CONSTANT) {
+         const uint32_t v = bi_apply_swizzle(srcs[s].value, srcs[s].swizzle);
+         const bool high = I->src[0].swizzle == BI_SWIZZLE_H11;
+         const bool abs = srcs[s].abs, neg = srcs[s].neg;
+
+         srcs[s] = bi_imm_u32(
+            fui(_mesa_half_to_float(high ? v >> 16 : v & 0xffff)));
+         srcs[s].abs = abs;
+         srcs[s].neg = neg;
+      } else if ((bi_is_ssa(srcs[s]) ||
+                  (srcs[s].type == BI_INDEX_FAU &&
+                   (srcs[s].value & BIR_FAU_UNIFORM))) &&
+                 srcs[s].swizzle <= BI_SWIZZLE_H11) {
+         srcs[s].swizzle =
+            bi_compose_swizzle_16(I->src[0].swizzle, srcs[s].swizzle);
+      } else {
+         return false;
+      }
+   }
+
+   bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
+   bi_instr *wide = bi_fcmp_f32_to(&b, I->dest[0], srcs[0], srcs[1], cmp->cmpf,
+                                   BI_RESULT_TYPE_M1);
+   I->nr_dests = 0;
+   bi_remove_instruction(I);
+   (void)wide;
+   return true;
 }
 
 void
@@ -258,6 +354,11 @@ bi_opt_mod_prop_forward(bi_context *ctx)
          continue;
       }
 
+      if (I->op == BI_OPCODE_S16_TO_S32 && bi_is_ssa(I->src[0]) &&
+          lut[I->src[0].value] &&
+          bi_fuse_widened_fcmp(ctx, I, lut[I->src[0].value]))
+         continue;
+
       bi_foreach_dest(I, d) {
          lut[I->dest[d].value] = I;
       }
@@ -273,6 +374,11 @@ bi_opt_mod_prop_forward(bi_context *ctx)
          bi_fuse_small_int_to_f32(ctx, I, mod);
          bi_fuse_f16_to_f32(ctx, I, s, mod);
 
+         if (ctx->arch == 9 && bi_is_ssa(I->src[s]) && lut[I->src[s].value]) {
+            mod = lut[I->src[s].value];
+            bi_fuse_fabsneg_widen(ctx, I, s, mod);
+         }
+
          if (bi_is_fabsneg(mod->op, size)) {
             if (mod->src[0].abs && !bi_takes_fabs(ctx->arch, I, mod->src[0], s))
                continue;
@@ -281,8 +387,16 @@ bi_opt_mod_prop_forward(bi_context *ctx)
                continue;
 
             I->src[s] = bi_compose_float_index(I->src[s], mod->src[0]);
+
+            /* What was negated may be a conversion: -F16_TO_F32(x.h0) */
+            if (ctx->arch == 9 && bi_is_ssa(I->src[s]) &&
+                lut[I->src[s].value])
+               bi_fuse_f16_to_f32(ctx, I, s, lut[I->src[s].value]);
          }
       }
+
+      if (bi_ignores_sign(ctx->arch, I))
+         I->src[0].abs = I->src[0].neg = false;
    }
 
    free(lut);

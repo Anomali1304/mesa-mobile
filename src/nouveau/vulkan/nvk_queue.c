@@ -15,10 +15,14 @@
 #include "nv_push_cl9039.h"
 #include "nv_push_cl9097.h"
 #include "nv_push_cl90b5.h"
+#include "nv_push_cla097.h"
 #include "nv_push_cla0c0.h"
 #include "cla1c0.h"
 #include "nv_push_clc3c0.h"
 #include "nv_push_clc397.h"
+
+/* Arbitrary limit. 4 GiB is hopefully enough */
+#define NVK_MAX_SLM_AREA_SIZE (4UL << 30)
 
 static VkResult
 nvk_queue_push(struct nvk_queue *queue, const struct nv_push *push);
@@ -197,48 +201,79 @@ nvk_queue_heap_state_bind_dev_heaps(struct nvk_queue *queue,
    return VK_SUCCESS;
 }
 
-static void
-nvk_queue_slm_state_init(struct nvk_queue_slm_state *qss)
+static VkResult
+nvk_queue_slm_state_init(struct nvk_device *dev, struct nvk_queue_slm_state *qss)
 {
    memset(qss, 0, sizeof(*qss));
 
-   /* Set something bogus to force it to flush on the first set */
-   qss->bytes_per_warp = -1;
-   qss->bytes_per_tpc = -1;
+   return nvk_mem_arena_init(dev, &qss->arena, NVKMD_MEM_LOCAL,
+                             /* map_flags */ 0, /* contiguous */ true,
+                             NVK_MAX_SLM_AREA_SIZE);
 }
 
 static void
 nvk_queue_slm_state_finish(struct nvk_device *dev,
                            struct nvk_queue_slm_state *qss)
 {
-   if (qss->mem)
-      nvkmd_mem_unref(qss->mem);
+   nvk_mem_arena_finish(dev, &qss->arena);
+}
+
+static VkResult
+nvk_queue_slm_state_grow_locked(struct nvk_device *dev,
+                                struct nvk_queue_slm_state *qss,
+                                const uint64_t min_size)
+{
+   while (nvk_mem_arena_size_B(&qss->arena) < min_size) {
+      VkResult res = nvk_mem_arena_grow_locked(dev, &qss->arena, NULL, NULL);
+      if (res != VK_SUCCESS)
+         return res;
+   }
+   return VK_SUCCESS;
 }
 
 static VkResult
 nvk_queue_slm_state_update(struct nvk_queue *queue,
-                           struct nvk_queue_slm_state *qss)
+                           struct nvk_queue_slm_state *qss,
+                           uint32_t bytes_per_warp)
 {
    struct nvk_device *dev = nvk_queue_device(queue);
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
 
-   struct nvkmd_mem *mem;
-   uint32_t bytes_per_warp, bytes_per_tpc;
-   mem = nvk_slm_area_get_mem_ref(&dev->slm, &bytes_per_warp, &bytes_per_tpc);
-   if (qss->mem == mem &&
-       qss->bytes_per_warp == bytes_per_warp &&
-       qss->bytes_per_tpc == bytes_per_tpc) {
-      /* No change */
-      if (mem)
-         nvkmd_mem_unref(mem);
-      return VK_SUCCESS;
-   }
+   /* The hardware seems to require this alignment for
+    * NV9097_SET_SHADER_LOCAL_MEMORY_E_DEFAULT_SIZE_PER_WARP
+    */
+   bytes_per_warp = align64(bytes_per_warp, 0x200);
 
-   if (qss->mem)
-      nvkmd_mem_unref(qss->mem);
-   qss->mem = mem;
-   qss->bytes_per_warp = bytes_per_warp;
-   qss->bytes_per_tpc = bytes_per_tpc;
+   uint64_t bytes_per_mp = bytes_per_warp * pdev->info.max_warps_per_mp;
+   uint64_t bytes_per_tpc = bytes_per_mp * pdev->info.mp_per_tpc;
+
+   /* The hardware seems to require this alignment for
+    * NVA0C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A_SIZE_LOWER.
+    */
+   bytes_per_tpc = align64(bytes_per_tpc, 0x8000);
+
+   uint64_t size = bytes_per_tpc * pdev->info.tpc_count;
+
+   /* The hardware seems to require this alignment for
+    * NV9097_SET_SHADER_LOCAL_MEMORY_D_SIZE_LOWER.
+    */
+   size = align64(size, 0x20000);
+
+   if (likely(size <= qss->size))
+      return VK_SUCCESS;
+
+   if (size > NVK_MAX_SLM_AREA_SIZE)
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "Exhausted shader local memory VA allocation");
+
+   simple_mtx_lock(&qss->arena.mutex);
+   VkResult result = nvk_queue_slm_state_grow_locked(dev, qss, size);
+   simple_mtx_unlock(&qss->arena.mutex);
+
+   if (result != VK_SUCCESS)
+      return result;
+
+   qss->size = size;
 
    uint32_t push_data[64];
    struct nv_push push;
@@ -246,11 +281,11 @@ nvk_queue_slm_state_update(struct nvk_queue *queue,
                 nvk_queue_subchannels_from_engines(queue->engines));
    struct nv_push *p = &push;
 
-   if (qss->mem) {
-      const uint64_t slm_addr = qss->mem->va->addr;
-      const uint64_t slm_size = qss->mem->size_B;
-      const uint64_t slm_per_warp = qss->bytes_per_warp;
-      const uint64_t slm_per_tpc = qss->bytes_per_tpc;
+   if (size) {
+      const uint64_t slm_addr = nvk_contiguous_mem_arena_base_address(&qss->arena);
+      const uint64_t slm_size = size;
+      const uint64_t slm_per_warp = bytes_per_warp;
+      const uint64_t slm_per_tpc = bytes_per_tpc;
       assert(!(slm_per_tpc & 0x7fff));
 
       if (queue->engines & NVKMD_ENGINE_COMPUTE) {
@@ -395,6 +430,45 @@ fail:
 }
 
 static VkResult
+nvk_queue_flush_shader_heap(struct nvk_queue *queue)
+{
+   struct nvk_device *dev = nvk_queue_device(queue);
+   nvk_heap_flush_maps(dev, &dev->shader_heap);
+
+   if (!(queue->engines & (NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE)))
+      return VK_SUCCESS;
+
+   const uint64_t shader_heap_update_count =
+      p_atomic_read(&dev->shader_heap_update_count);
+
+   if (queue->shader_heap_update_count == shader_heap_update_count)
+      return VK_SUCCESS;
+
+   uint32_t push_data[1];
+   struct nv_push push;
+   nv_push_init(&push, push_data, 1,
+                nvk_queue_subchannels_from_engines(queue->engines));
+   struct nv_push *p = &push;
+
+   if (queue->engines & NVKMD_ENGINE_3D) {
+      P_IMMD_WORD(p, NVA097, INVALIDATE_SHADER_CACHES_NO_WFI, {
+         .instruction = INSTRUCTION_TRUE,
+      });
+   } else if (queue->engines & NVKMD_ENGINE_COMPUTE) {
+      P_IMMD_WORD(p, NVA0C0, INVALIDATE_SHADER_CACHES_NO_WFI, {
+         .instruction = INSTRUCTION_TRUE,
+      });
+   }
+
+   VkResult result = nvk_queue_push(queue, p);
+   if (result != VK_SUCCESS)
+      return result;
+
+   queue->shader_heap_update_count = shader_heap_update_count;
+   return result;
+}
+
+static VkResult
 nvk_queue_submit_exec(struct nvk_queue *queue,
                       struct vk_queue_submit *submit)
 {
@@ -404,10 +478,19 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
    if (submit->command_buffer_count > 0) {
       nvk_descriptor_table_flush_map(dev, &dev->images);
       nvk_descriptor_table_flush_map(dev, &dev->samplers);
-      nvk_heap_flush_maps(dev, &dev->shader_heap);
       assert(dev->event_heap.arena.mem_flags & NVKMD_MEM_COHERENT);
 
-      result = nvk_queue_slm_state_update(queue, &queue->slm_state);
+      result = nvk_queue_flush_shader_heap(queue);
+      if (result != VK_SUCCESS)
+         return result;
+
+      uint32_t max_slm = 0;
+      for (unsigned i = 0; i < submit->command_buffer_count; i++) {
+         struct nvk_cmd_buffer *cmd =
+            container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
+         max_slm = MAX2(max_slm, cmd->max_slm_per_warp_size);
+      }
+      result = nvk_queue_slm_state_update(queue, &queue->slm_state, max_slm);
       if (result != VK_SUCCESS)
          return result;
 
@@ -588,7 +671,10 @@ nvk_queue_create(struct nvk_device *dev,
       goto fail_alloc;
 
    nvk_queue_heap_state_init(&queue->heap_state);
-   nvk_queue_slm_state_init(&queue->slm_state);
+
+   result = nvk_queue_slm_state_init(dev, &queue->slm_state);
+   if (result != VK_SUCCESS)
+      goto fail_init;
 
    queue->engines =
       nvk_queue_engines_from_queue_flags(queue_family->queue_flags);
@@ -600,7 +686,7 @@ nvk_queue_create(struct nvk_device *dev,
       result = nvkmd_dev_create_ctx(dev->nvkmd, &dev->vk.base,
                                     queue->engines, &queue->exec_ctx);
       if (result != VK_SUCCESS)
-         goto fail_init;
+         goto fail_slm;
 
       result = nvkmd_dev_alloc_mem(dev->nvkmd, &dev->vk.base,
                                    4096, 0, NVKMD_MEM_LOCAL,
@@ -645,8 +731,9 @@ fail_draw_cb0:
 fail_exec_ctx:
    if (queue->exec_ctx != NULL)
       nvkmd_ctx_destroy(queue->exec_ctx);
-fail_init:
+fail_slm:
    nvk_queue_slm_state_finish(dev, &queue->slm_state);
+fail_init:
    nvk_queue_heap_state_finish(dev, &queue->heap_state);
    vk_queue_finish(&queue->vk);
 fail_alloc:

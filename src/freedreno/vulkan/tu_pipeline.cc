@@ -53,6 +53,11 @@ emit_load_state(struct tu_cs *cs, unsigned opcode, enum a6xx_state_type st,
    tu_cs_emit_qw(cs, offset | (base << 28));
 }
 
+/* Combined image samplers need two CP_LOAD_STATE6 packets per array element and stage, and each packet costs CP time,
+ * so we have to put some limit to reduce CP overhead. From tests preloading more than 16 is never beneficial.
+ */
+#define TU_MAX_PRELOAD_COMBINED_SAMPLERS_PER_STAGE 16
+
 static unsigned
 tu6_load_state_size(struct tu_pipeline *pipeline,
                     struct tu_pipeline_layout *layout)
@@ -98,7 +103,7 @@ tu6_load_state_size(struct tu_pipeline *pipeline,
             /* Because of how we pack combined images and samplers, we
              * currently can't use one packet for the whole array.
              */
-            count = stage_count * binding->array_size * 2;
+            count = stage_count * MIN2(binding->array_size, TU_MAX_PRELOAD_COMBINED_SAMPLERS_PER_STAGE) * 2;
             break;
          case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
          case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
@@ -124,6 +129,10 @@ tu6_emit_load_state(struct tu_device *device,
 
    struct tu_cs cs;
    tu_cs_begin_sub_stream(&pipeline->cs, size, &cs);
+
+   unsigned combined_samplers_budget[MESA_SHADER_STAGES];
+   for (unsigned s = 0; s < MESA_SHADER_STAGES; s++)
+      combined_samplers_budget[s] = TU_MAX_PRELOAD_COMBINED_SAMPLERS_PER_STAGE;
 
    for (unsigned i = 0; i < layout->num_sets; i++) {
       /* From 13.2.7. Descriptor Set Binding:
@@ -226,7 +235,9 @@ tu6_emit_load_state(struct tu_device *device,
                /* TODO: We could emit less CP_LOAD_STATE6 if we used
                 * struct-of-arrays instead of array-of-structs.
                 */
-               for (unsigned i = 0; i < count; i++) {
+               unsigned num = MIN2(count, combined_samplers_budget[stage]);
+               combined_samplers_budget[stage] -= num;
+               for (unsigned i = 0; i < num; i++) {
                   unsigned tex_offset = offset + 2 * i * FDL6_TEX_CONST_DWORDS;
                   unsigned sam_offset = offset + (2 * i + 1) * FDL6_TEX_CONST_DWORDS;
                   emit_load_state(&cs, tu6_stage2opcode(stage),
@@ -2131,6 +2142,15 @@ done:
       }
    }
 
+   /* A complete pipeline may not have FS at all, which is allowed when rasterizer discard is statically enabled. */
+   if (pipeline->type == TU_PIPELINE_GRAPHICS && !shaders[MESA_SHADER_FRAGMENT]) {
+      assert(builder->graphics_state.rs && builder->graphics_state.rs->rasterizer_discard_enable &&
+             !BITSET_TEST(builder->graphics_state.dynamic, MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE));
+      shaders[MESA_SHADER_FRAGMENT] =
+         builder->fragment_density_map ? builder->device->empty_fs_fdm : builder->device->empty_fs;
+      vk_pipeline_cache_object_ref(&shaders[MESA_SHADER_FRAGMENT]->base);
+   }
+
    if (shaders[MESA_SHADER_VERTEX]) {
       const struct ir3_shader_variant *vs =
          shaders[MESA_SHADER_VERTEX]->variant;
@@ -2747,6 +2767,7 @@ tu_fdm_per_bin_offset(VkExtent2D frag_area, VkRect2D bin,
    };
 }
 
+template <chip CHIP>
 static void
 fdm_apply_viewports(struct tu_cmd_buffer *cmd, struct tu_cs *cs, void *data,
                     VkOffset2D common_bin_offset,
@@ -2759,6 +2780,13 @@ fdm_apply_viewports(struct tu_cmd_buffer *cmd, struct tu_cs *cs, void *data,
       static_cast<const struct apply_viewport_state *>(data);
 
    struct vk_viewport_state vp = state->vp;
+
+   /* On a8xx the HW transforms the viewport and scissor when HW bin scaling
+    * is in use. It may not be, e.g. with more than MAX_HW_SCALED_VIEWS
+    * layers, and then we have to scale in SW like on a7xx.
+    */
+   bool hw_transform = CHIP >= A8XX && tile->hw_bin_scale && !binning &&
+                       !state->custom_resolve;
 
    for (unsigned i = 0; i < state->vp.viewport_count; i++) {
       /* Note: If we're using shared scaling, the scale should already be the
@@ -2779,9 +2807,10 @@ fdm_apply_viewports(struct tu_cmd_buffer *cmd, struct tu_cs *cs, void *data,
        */
       VkViewport viewport =
          state->fake_single_viewport ? state->vp.viewports[0] : state->vp.viewports[i];
-      if (frag_area.width == 1 && frag_area.height == 1 &&
-          common_bin_offset.x == bin.offset.x &&
-          common_bin_offset.y == bin.offset.y) {
+      if (hw_transform ||
+          (frag_area.width == 1 && frag_area.height == 1 &&
+           common_bin_offset.x == bin.offset.x &&
+           common_bin_offset.y == bin.offset.y)) {
          vp.viewports[i] = viewport;
          continue;
       }
@@ -2831,9 +2860,10 @@ fdm_apply_viewports(struct tu_cmd_buffer *cmd, struct tu_cs *cs, void *data,
       vp.viewports[i].y = scale_y * viewport.y + offset.y;
    }
 
-   TU_CALLX(cs->device, tu6_emit_viewport)(cs, &vp, &state->rs);
+   tu6_emit_viewport<CHIP>(cs, &vp, &state->rs);
 }
 
+template <chip CHIP>
 static void
 tu6_emit_viewport_fdm(struct tu_cs *cs, struct tu_cmd_buffer *cmd,
                       const struct vk_viewport_state *vp,
@@ -2852,12 +2882,12 @@ tu6_emit_viewport_fdm(struct tu_cs *cs, struct tu_cmd_buffer *cmd,
       state.vp.viewport_count = num_views;
    else if (cmd->state.per_layer_viewport)
       state.vp.viewport_count = cmd->state.max_fdm_layers;
-   unsigned size = TU_CALLX(cmd->device, tu6_viewport_size)(cmd->device, &state.vp, &state.rs);
+   unsigned size = tu6_viewport_size<CHIP>(cmd->device, &state.vp, &state.rs);
    tu_cs_begin_sub_stream(&cmd->sub_cs, size, cs);
    tu_create_fdm_bin_patchpoint(cmd, cs, size, TU_FDM_NONE,
-                                fdm_apply_viewports, state);
+                                fdm_apply_viewports<CHIP>, state);
    cmd->state.rp.shared_viewport |= !cmd->state.per_view_viewport &&
-      !cmd->state.program.per_layer_viewport;
+      !cmd->state.program->per_layer_viewport;
 }
 
 static const enum mesa_vk_dynamic_graphics_state tu_scissor_state[] = {
@@ -2908,6 +2938,7 @@ tu6_emit_scissor(struct tu_cs *cs, const struct vk_viewport_state *vp)
    }
 }
 
+template <chip CHIP>
 static void
 fdm_apply_scissors(struct tu_cmd_buffer *cmd, struct tu_cs *cs, void *data,
                    VkOffset2D common_bin_offset,
@@ -2921,6 +2952,13 @@ fdm_apply_scissors(struct tu_cmd_buffer *cmd, struct tu_cs *cs, void *data,
 
    struct vk_viewport_state vp = state->vp;
 
+   /* On a8xx the HW transforms the viewport and scissor when HW bin scaling
+    * is in use. It may not be, e.g. with more than MAX_HW_SCALED_VIEWS
+    * layers, and then we have to scale in SW like on a7xx.
+    */
+   bool hw_transform = CHIP >= A8XX && tile->hw_bin_scale && !binning &&
+                       !state->custom_resolve;
+
    for (unsigned i = 0; i < vp.scissor_count; i++) {
       unsigned view = (state->share_scale || views == 1) ? 0 : i;
       VkExtent2D frag_area = tile->frag_areas[view];
@@ -2928,6 +2966,23 @@ fdm_apply_scissors(struct tu_cmd_buffer *cmd, struct tu_cs *cs, void *data,
       VkRect2D scissor =
          state->fake_single_viewport ? state->vp.scissors[0] : state->vp.scissors[i];
       VkOffset2D hw_viewport_offset = hw_viewport_offsets[view];
+
+      if (hw_transform) {
+         int32_t min_x = MAX2(scissor.offset.x, bin.offset.x);
+         int32_t min_y = MAX2(scissor.offset.y, bin.offset.y);
+         int32_t max_x =
+            MIN2(scissor.offset.x + (int32_t)scissor.extent.width,
+                 bin.offset.x + (int32_t)bin.extent.width);
+         int32_t max_y =
+            MIN2(scissor.offset.y + (int32_t)scissor.extent.height,
+                 bin.offset.y + (int32_t)bin.extent.height);
+         vp.scissors[i].offset = (VkOffset2D) { min_x, min_y };
+         vp.scissors[i].extent = (VkExtent2D) {
+            (uint32_t)MAX2(max_x - min_x, 0),
+            (uint32_t)MAX2(max_y - min_y, 0),
+         };
+         continue;
+      }
 
       VkOffset2D tile_start = common_bin_offset;
       if (state->custom_resolve && !binning) {
@@ -2982,9 +3037,10 @@ fdm_apply_scissors(struct tu_cmd_buffer *cmd, struct tu_cs *cs, void *data,
          MIN2(max.y, tile_start.y + scaled_height) - vp.scissors[i].offset.y;
    }
 
-   TU_CALLX(cs->device, tu6_emit_scissor)(cs, &vp);
+   tu6_emit_scissor<CHIP>(cs, &vp);
 }
 
+template <chip CHIP>
 static void
 tu6_emit_scissor_fdm(struct tu_cs *cs, struct tu_cmd_buffer *cmd,
                      const struct vk_viewport_state *vp)
@@ -3001,11 +3057,11 @@ tu6_emit_scissor_fdm(struct tu_cs *cs, struct tu_cmd_buffer *cmd,
       state.vp.scissor_count = num_views;
    else if (cmd->state.per_layer_viewport)
       state.vp.scissor_count = cmd->state.max_fdm_layers;
-   unsigned size = TU_CALLX(cmd->device, tu6_scissor_size)(cmd->device, &state.vp);
+   unsigned size = tu6_scissor_size<CHIP>(cmd->device, &state.vp);
    tu_cs_begin_sub_stream(&cmd->sub_cs, size, cs);
    if (size == 0)
       return;
-   tu_create_fdm_bin_patchpoint(cmd, cs, size, TU_FDM_NONE, fdm_apply_scissors,
+   tu_create_fdm_bin_patchpoint(cmd, cs, size, TU_FDM_NONE, fdm_apply_scissors<CHIP>,
                                 state);
 }
 
@@ -3555,8 +3611,14 @@ tu6_emit_rast(struct tu_cs *cs,
 
    tu_cs_emit_regs(cs, VPC_RAST_CNTL(CHIP, polygon_mode));
 
+   enum a6xx_polygon_mode pc_polygon_mode = polygon_mode;
+   if (CHIP == A8XX && pc_polygon_mode == POLYMODE6_TRIANGLES &&
+       FD_QUIRK(cs->device->physical_device->info,
+                QCTDD11454083_indexed_draw_degenerate_prims))
+      pc_polygon_mode = POLYMODE6_LINES;
+
    tu_cs_emit_regs(cs,
-                   PC_DGEN_RAST_CNTL(CHIP, polygon_mode));
+                   PC_DGEN_RAST_CNTL(CHIP, pc_polygon_mode));
 
    if (CHIP >= A8XX)
       tu_cs_emit_regs(cs, GRAS_RAST_CNTL(CHIP, polygon_mode));
@@ -4253,7 +4315,7 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
        !(cmd->state.pipeline_draw_states & (1u << id))) {                     \
       if (cmd->state.has_fdm || cmd->state.per_layer_viewport) {              \
          tu_cs_set_writeable(&cmd->sub_cs, true);                             \
-         tu6_emit_##name##_fdm(&cs, cmd, __VA_ARGS__);                        \
+         tu6_emit_##name##_fdm<CHIP>(&cs, cmd, __VA_ARGS__);                  \
          cmd->state.dynamic_state[id] =                                       \
             tu_cs_end_draw_state(&cmd->sub_cs, &cs);                          \
          tu_cs_set_writeable(&cmd->sub_cs, false);                            \
@@ -4349,8 +4411,8 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
                cmd->state.dirty & (TU_CMD_DIRTY_SUBPASS | TU_CMD_DIRTY_SHADING_RATE),
                &cmd->vk.dynamic_graphics_state.fsr,
                cmd->state.subpass->fsr_attachment != VK_ATTACHMENT_UNUSED,
-               cmd->state.program.writes_shading_rate,
-               cmd->state.program.reads_shading_rate);
+               cmd->state.program->writes_shading_rate,
+               cmd->state.program->reads_shading_rate);
    }
    /* For SW multiview (no HW multiview), don't enable HW multiview
     * registers -- the driver handles multiview via draw duplication.
@@ -4383,7 +4445,7 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
                    cmd->state.shaders[MESA_SHADER_VERTEX],
                    cmd->state.shaders[MESA_SHADER_TESS_CTRL],
                    cmd->state.shaders[MESA_SHADER_TESS_EVAL],
-                   &cmd->state.program,
+                   cmd->state.program,
                    cmd->vk.dynamic_graphics_state.ts.patch_control_points);
    if (!cmd->device->physical_device->info->props.has_coherent_ubwc_flag_caches) {
       DRAW_STATE_COND(prim_mode_sysmem,

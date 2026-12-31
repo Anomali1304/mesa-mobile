@@ -26,7 +26,6 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
         lower_isign: true,
         lower_find_lsb: true,
         lower_ifind_msb: true,
-        lower_fdph: true,
         lower_fsqrt: true,
 
         lower_fsign: true,
@@ -36,6 +35,13 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
         lower_bitfield_extract8: true,
         lower_bitfield_extract16: true,
         has_bitfield_select: true,
+        has_uclz: true,
+
+        has_rotate8: true,
+        has_rotate16: true,
+        // In v11 32-bit shift/lops are on the CVT, we're better off with the
+        // lowered version instead of using the SFU.
+        has_rotate32: arch <= 10,
 
         lower_pack_64_4x16: true,
         lower_pack_half_2x16: true,
@@ -84,7 +90,6 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
         support_indirect_inputs: 0,
         lower_hadd: arch >= 11,
         lower_hadd64: true,
-        lower_mul_32x16: true,
         discard_is_demote: true,
         has_udot_4x8: true,
         has_udot_4x8_sat: true,
@@ -99,6 +104,7 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
         },
         lower_mediump_io: Some(pan_nir_lower_mediump_io),
         io_options: nir_io_has_intrinsics | nir_io_non_interpolated_as_uint,
+        has_store_global_bounded: arch >= 12,
         ..Default::default()
     }
 }
@@ -260,7 +266,7 @@ fn encode_no_psiz_variant(
 }
 
 fn print_disassembly(bin: &[u32], arch: u8) {
-    use crate::decode::{Args, disassemble};
+    use kraid_decode_rs::decode::{Args, disassemble};
 
     let mut lock = std::io::stderr().lock();
     let args = Args {
@@ -318,8 +324,9 @@ pub extern "C" fn kraid_compile_nir(
         pass!(s.opt_promote_consts(&mut info.fau));
     }
     pass!(s.opt_exec_units());
+    pass!(s.legalize_early());
     pass!(s.schedule_for_pressure());
-    pass!(s.legalize());
+    pass!(s.legalize_late());
     // Shader::assign_registers() uses pass!() internally
     s.assign_registers();
     pass!(s.lower_copy());

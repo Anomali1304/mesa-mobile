@@ -31,11 +31,9 @@ struct parameter_info {
 };
 
 struct param_assignment_hints {
-   param_assignment_hints() { BITSET_ZERO(registers_to_avoid); }
-
    std::vector<std::optional<parameter_info>> param_affinities;
    std::optional<parameter_info> stack_pointer_affinity;
-   BITSET_DECLARE(registers_to_avoid, 512);
+   bitset<512> registers_to_avoid;
 };
 
 struct call_info {
@@ -155,6 +153,7 @@ struct isel_context {
 
    /* NIR range analysis. */
    struct hash_table* range_ht;
+   nir_signed_range_state* signed_ht;
    nir_fp_analysis_state fp_class_ht;
 
    Temp arg_temps[AC_MAX_ARGS];
@@ -173,8 +172,6 @@ struct isel_context {
    /* WQM information */
    uint32_t wqm_block_idx;
    uint32_t wqm_instruction_idx;
-
-   BITSET_DECLARE(output_args, AC_MAX_ARGS);
 
    /* Function information */
    ABI callee_abi;

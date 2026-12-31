@@ -27,7 +27,7 @@ max_stride_for_type(enum jay_type T)
 }
 
 static bool
-restrict_mixed_strides(jay_inst *I, unsigned s)
+restrict_mixed_strides(jay_shader *shader, jay_inst *I, unsigned s)
 {
    /* From the hardware spec section "Register Region Restrictions":
     *
@@ -52,17 +52,26 @@ restrict_mixed_strides(jay_inst *I, unsigned s)
           jay_type_size_bits(I->type) == 64 ||
           (I->op == JAY_OPCODE_MUL_32X16 || I->op == JAY_OPCODE_MUL_32) ||
           (jay_is_send_like(I) || I->op == JAY_OPCODE_DPAS) ||
-          jay_is_shuffle_like(I) ||
+          jay_opcode_infos[I->op].shuffle ||
+          I->op == JAY_OPCODE_REPLICATE ||
           (I->op == JAY_OPCODE_CVT &&
            jay_cvt_src_type(I) == JAY_TYPE_F16 &&
            !jay_type_is_any_float(I->type)) ||
+          (shader->devinfo->ver >= 35 && jay_num_isa_srcs(I) >= 2) ||
           s == 2;
 }
 
 enum jay_stride
-jay_dst_stride_minmax(jay_inst *I, bool do_max)
+jay_dst_stride_minmax(jay_shader *shader, jay_inst *I, bool do_max)
 {
    assert(I->dst.file == GPR || jay_is_null(I->dst));
+
+   /* Spills/fills always happen at stride-4, because the data port is bonkers
+    * and trying to make anything else work is a descent into madness.
+    */
+   if (jay_is_send_like(I) && I->op == JAY_OPCODE_MOV) {
+      return JAY_STRIDE_4;
+   }
 
    enum jay_stride min = min_stride_for_type(I->type);
    enum jay_stride max = max_stride_for_type(I->type);
@@ -93,11 +102,6 @@ jay_dst_stride_minmax(jay_inst *I, bool do_max)
       return JAY_STRIDE_4;
    }
 
-   /* SLICE_REPACK assume its operands use 4-byte stride. */
-   if (I->op == JAY_OPCODE_SLICE_REPACK) {
-      return JAY_STRIDE_4;
-   }
-
    /* V/UV types are restricted */
    if (I->op == JAY_OPCODE_SHR_ODD_SUBSPANS_BY_4) {
       return JAY_STRIDE_2;
@@ -110,29 +114,46 @@ jay_dst_stride_minmax(jay_inst *I, bool do_max)
       return min;
    }
 
-   return (do_max && !restrict_mixed_strides(I, 0)) ? max : min;
+   return (do_max && !restrict_mixed_strides(shader, I, 0)) ? max : min;
 }
 
 enum jay_stride
-jay_src_stride_minmax(jay_inst *I, unsigned s, bool do_max)
+jay_src_stride_minmax(jay_shader *shader, jay_inst *I, unsigned s,
+                      bool do_max)
 {
    assert(I->src[s].file == GPR);
 
    enum jay_stride min = min_stride_for_type(jay_src_type(I, s));
    enum jay_stride max = max_stride_for_type(jay_src_type(I, s));
 
+   /* Spills/fills always happen at stride-4, because the data port is bonkers
+    * and trying to make anything else work is a descent into madness.
+    */
+   if (jay_is_send_like(I) && I->op == JAY_OPCODE_MOV) {
+      return JAY_STRIDE_4;
+   }
+
+   /* Shuffles are always 32-bit granularity right now. Changing this would
+    * require changing the math at an isel level.
+    */
+   if (I->op == JAY_OPCODE_SHUFFLE) {
+      return JAY_STRIDE_4;
+   }
+
    /* Stride 8 would result in the input spanning four GRFs for SIMD32. */
    if (I->op == JAY_OPCODE_OFFSET_PACKED_PIXEL_COORDS && do_max) {
       max = JAY_STRIDE_4;
    }
 
-   /* BSpec 56640: bfloat sources must be packed */
+   /* BSpec 56640: bfloat sources must be packed.
+    *
+    * In case we have a f32 source with a bfloat destination, that is also
+    * packed, even though the bfloat destination is packed, in a weird twist on
+    * the "must match strides" rule that ostensibly applies to floating point.
+    */
    if (jay_src_type(I, s) == JAY_TYPE_BF16) {
       return JAY_STRIDE_2;
-   }
-
-   /* SLICE_REPACK assume its operands use 4-byte stride. */
-   if (I->op == JAY_OPCODE_SLICE_REPACK) {
+   } else if (I->type == JAY_TYPE_BF16 && jay_src_type(I, s) == JAY_TYPE_F32) {
       return JAY_STRIDE_4;
    }
 
@@ -142,7 +163,7 @@ jay_src_stride_minmax(jay_inst *I, unsigned s, bool do_max)
     * Shuffles could theoretically support regioning but it would be nontrivial
     * and probably pointless most of the time.
     */
-   if (jay_is_send_like(I) || jay_is_shuffle_like(I)) {
+   if (jay_is_send_like(I) || jay_opcode_infos[I->op].shuffle) {
       return min;
    }
 
@@ -154,8 +175,8 @@ jay_src_stride_minmax(jay_inst *I, unsigned s, bool do_max)
       max = JAY_STRIDE_4;
    }
 
-   if (restrict_mixed_strides(I, s) && I->dst.file == GPR)
-      return jay_dst_stride_minmax(I, do_max);
+   if (restrict_mixed_strides(shader, I, s) && I->dst.file == GPR)
+      return jay_dst_stride_minmax(shader, I, do_max);
 
-   return (do_max && !restrict_mixed_strides(I, s)) ? max : min;
+   return (do_max && !restrict_mixed_strides(shader, I, s)) ? max : min;
 }

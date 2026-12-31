@@ -6,6 +6,7 @@
 /* Bottom-up local scheduler to reduce register pressure */
 
 #include "util/dag.h"
+#include "bi_debug.h"
 #include "compiler.h"
 
 /* How to choose between ready instructions with the same pressure effect */
@@ -37,6 +38,19 @@ static const struct sched_policy {
    {SCHED_TIE_RECENT, 32},
 };
 
+
+/* Pressure that still gets all the threads. Of the 32 registers, coverage and
+ * sample ID keep theirs (v9), and vectors have to be placed around them. */
+#define FULL_THREADS_REGS(ctx)                                                 \
+   ((ctx)->arch == 9 && !bifrost_no_pack_halves()                      \
+       ? BI_MAX_REGS / 2 - 3                                                   \
+       : BI_MAX_REGS / 2)
+
+/* How many registers too many bi_pack_halves() is expected to make up for */
+#define PACK_REACH 6
+
+/* How many registers another policy is expected to save over the first */
+#define SEARCH_REACH 8
 
 struct sched_ctx {
    /* Dependency graph */
@@ -471,8 +485,9 @@ pressure_schedule_block(bi_context *ctx, bi_block *block, struct sched_ctx *s,
        * lowest threshold can use all of its own pressure.
        */
       const struct sched_policy *policy = &sched_policies[0];
-      signed min_pressure = INT32_MAX;
-      bool search = orig_max_pressure > BI_MAX_REGS / 2;
+      signed min_pressure = INT32_MAX, first_pressure = INT32_MAX;
+      const signed full = FULL_THREADS_REGS(ctx);
+      bool search = orig_max_pressure > full;
 
       for (unsigned p = 0; search && p < ARRAY_SIZE(sched_policies); ++p) {
          signed pressure =
@@ -484,9 +499,24 @@ pressure_schedule_block(bi_context *ctx, bi_block *block, struct sched_ctx *s,
             policy = &sched_policies[p];
          }
 
-         /* The rest only matter for blocks that would spill */
-         if (min_pressure <= BI_MAX_REGS)
+         if (p == 0)
+            first_pressure = pressure;
+
+         /* Below this nothing more is to be had: twice the threads */
+         if (min_pressure <= full)
             break;
+
+         /* And from up here the other policies do not get that far */
+         if (first_pressure > full + PACK_REACH + SEARCH_REACH &&
+             first_pressure <= BI_MAX_REGS)
+            break;
+      }
+
+      /* Neither the thread count nor spilling changes: take the first order */
+      if (search && min_pressure > full + PACK_REACH &&
+          first_pressure <= BI_MAX_REGS) {
+         min_pressure = first_pressure;
+         policy = &sched_policies[0];
       }
 
       /* If nothing beats the original order, only hide latency */
@@ -496,10 +526,17 @@ pressure_schedule_block(bi_context *ctx, bi_block *block, struct sched_ctx *s,
       signed limit = orig_max_pressure;
       if (min_pressure < orig_max_pressure) {
          signed budget =
-            min_pressure <= BI_MAX_REGS / 2 ? BI_MAX_REGS / 2 : BI_MAX_REGS;
+            min_pressure <= full ? full : BI_MAX_REGS;
 
          limit = MIN2(limit, MAX2(budget, min_pressure));
       }
+
+      /* bi_pack_halves() can win the last registers for all the threads, if
+       * they do not go to messages issued early. */
+      const bool in_reach =
+         ctx->arch == 9 && search && min_pressure > full &&
+         min_pressure <= full + PACK_REACH &&
+         min_pressure <= orig_max_pressure && !bifrost_no_pack_halves();
 
       signed max_pressure = schedule_order(ctx, block, s, memctx, policy, limit,
                                            true, live_out, schedule);
@@ -507,12 +544,24 @@ pressure_schedule_block(bi_context *ctx, bi_block *block, struct sched_ctx *s,
       use = max_pressure < orig_max_pressure ||
             (max_pressure == orig_max_pressure && s->latency_tiebreak_used);
 
-      /* The greedy choices after a hoist can still end up above the limit */
-      if (max_pressure > limit) {
+      if (bifrost_debug & BIFROST_DBG_VERBOSE)
+         fprintf(stderr, "\nblock%u: lowest %d, limit %d, with messages early %d\n",
+                 block->index, min_pressure, limit, max_pressure);
+
+      if (in_reach) {
+         schedule_order(ctx, block, s, memctx, policy, 0, false, live_out,
+                        schedule);
+         use = true;
+      } else if (max_pressure > limit) {
+         /* The greedy choices after a hoist can still end up above the limit */
          use = schedule_order(ctx, block, s, memctx, policy, 0, false, live_out,
                               schedule) < orig_max_pressure;
       }
    }
+
+   if ((bifrost_debug & BIFROST_DBG_VERBOSE) && nr_ins > 20)
+      fprintf(stderr, "\nscheduled block%u: %u instructions, pressure was %d%s\n",
+              block->index, nr_ins, orig_max_pressure, use ? "" : ", kept");
 
    /* Apply the schedule */
    for (unsigned i = 0; use && i < nr_ins && schedule[i]; ++i) {
@@ -521,6 +570,84 @@ pressure_schedule_block(bi_context *ctx, bi_block *block, struct sched_ctx *s,
    }
 
    free(schedule);
+}
+
+/* Interpolates at the center and leaves the position for others */
+static bool
+stores_center(const bi_instr *I)
+{
+   return bi_get_opcode_props(I)->message == BIFROST_MESSAGE_VARYING &&
+          I->source_format != BI_SOURCE_FORMAT_FLAT16 &&
+          I->source_format != BI_SOURCE_FORMAT_FLAT32 &&
+          I->update == BI_UPDATE_STORE && I->sample == BI_SAMPLE_CENTER;
+}
+
+/*
+ * A fused fetch takes the position that a varying load has left, see
+ * bi_opt_var_position_chain(). The other way around does not work: a varying
+ * load behind the fetch computes the position again, and waits until the
+ * texture is there because both write the same hidden register. So put the first
+ * load in front of the first fetch, unless that takes more registers.
+ */
+static void
+position_before_fetch(bi_context *ctx, bi_block *block, struct sched_ctx *s)
+{
+   bi_instr *fetch = NULL, *load = NULL;
+
+   bi_foreach_instr_in_block(block, I) {
+      if (I->op == BI_OPCODE_VAR_TEX_BUF_SINGLE) {
+         if (!fetch)
+            fetch = I;
+      } else if (bi_get_opcode_props(I)->message == BIFROST_MESSAGE_VARYING) {
+         load = I;
+         break;
+      }
+   }
+
+   if (!fetch || !load || !stores_center(load))
+      return;
+
+   bi_foreach_src(load, i) {
+      if (load->src[i].type != BI_INDEX_FAU)
+         return;
+   }
+
+   signed pressure = 0, highest = 0, between = 0;
+   bool inside = false;
+   unsigned v;
+
+   BITSET_FOREACH_SET(v, block->ssa_live_out, ctx->ssa_alloc)
+      pressure += s->widths[v];
+
+   memcpy(s->live, block->ssa_live_out, BITSET_BYTES(ctx->ssa_alloc));
+
+   bi_foreach_instr_in_block_rev(block, I) {
+      if (I->op == BI_OPCODE_PHI)
+         break;
+
+      signed here = pressure + calculate_dest_overhead(I, s->live, s->widths);
+      pressure += calculate_pressure_delta(I, s->live, s->widths);
+      here = MAX2(here, pressure);
+      highest = MAX2(highest, here);
+
+      if (inside)
+         between = MAX2(between, here);
+
+      if (I == load)
+         inside = true;
+      else if (I == fetch)
+         inside = false;
+
+      bi_liveness_ins_update_ssa(s->live, I);
+   }
+
+   const signed width = util_next_power_of_two(s->widths[load->dest[0].value]);
+
+   if (between + width > MAX2(highest, FULL_THREADS_REGS(ctx)))
+      return;
+
+   bi_remove_instruction(load);
+   list_addtail(&load->link, &fetch->link);
 }
 
 void
@@ -543,6 +670,9 @@ bi_pressure_schedule(bi_context *ctx)
       struct sched_ctx sctx = {.live = live, .widths = widths};
 
       pressure_schedule_block(ctx, block, &sctx, memctx);
+
+      if (ctx->arch == 9 && !bifrost_no_position_first())
+         position_before_fetch(ctx, block, &sctx);
    }
 
    ralloc_free(memctx);

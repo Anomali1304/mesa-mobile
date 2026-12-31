@@ -55,6 +55,8 @@ fi
 if [ -n "$VKD3D_PROTON_TAG" ]; then
   # Are we using the right vkd3d-proton version?
   ci_tag_test_time_check "VKD3D_PROTON_TAG"
+else
+  rm -rf /vkd3d-proton-tests
 fi
 
 if [ -n "${OPENCL_CTS_TAG:-}" ]; then
@@ -228,7 +230,7 @@ if [ -n "$FLAKES_CHANNEL" ]; then
          --host irc.oftc.net \
          --port 6667 \
          --results $RESULTS_DIR/results.csv \
-         --channel "$FLAKES_CHANNEL" \
+         --channel $FLAKES_CHANNEL \
          --runner "$CI_RUNNER_DESCRIPTION" \
          --job "$CI_JOB_ID" \
          --url "$CI_JOB_URL" \

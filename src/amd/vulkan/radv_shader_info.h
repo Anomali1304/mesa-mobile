@@ -234,6 +234,7 @@ struct radv_shader_info {
       bool uses_full_subgroups : 1;
       bool linear_taskmesh_dispatch : 1;
       bool has_query : 1; /* Task shader only */
+      bool has_variable_block_size : 1;
 
       uint32_t derivative_group : 2;
    } cs;
@@ -250,6 +251,7 @@ struct radv_shader_info {
       bool tes_reads_tess_factors : 1;
    } tcs;
    struct {
+      uint32_t task_payload_size;
       enum mesa_prim output_prim : 8; /* byte-size aligned */
       bool needs_ms_scratch_ring;
       bool has_task; /* If mesh shader is used together with a task shader. */
@@ -373,7 +375,7 @@ void radv_nir_shader_info_pass(const struct radv_compiler_info *compiler_info, c
                                const struct radv_graphics_state_key *gfx_state, bool consider_force_vrs,
                                struct radv_shader_info *info);
 
-bool radv_force_disable_vrs(enum amd_gfx_level gfx_level, const struct nir_shader *nir,
+bool radv_force_disable_vrs(const struct radv_compiler_info *compiler_info, const struct nir_shader *nir,
                             const struct radv_graphics_state_key *gfx_state);
 
 void radv_get_esgs_gsvs_ring_size(const struct radv_device *device, struct radv_shader_regs *regs,

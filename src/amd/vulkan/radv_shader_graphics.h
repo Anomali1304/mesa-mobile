@@ -153,15 +153,16 @@ void radv_init_ps_epilog_format_infos(struct radv_compiler_info *compiler_info);
 struct radv_ps_epilog_key radv_generate_ps_epilog_key(const struct radv_compiler_info *compiler_info,
                                                       const struct radv_ps_epilog_state *state);
 
+void radv_graphics_state_key_init(const struct radv_compiler_info *compiler_info, struct radv_graphics_state_key *key);
+
 void radv_graphics_shaders_spirv_to_nir(const struct radv_compiler_info *compiler_info,
                                         struct radv_shader_stage *stages,
                                         bool is_internal);
 
-void radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *stages,
-                                   const struct radv_graphics_state_key *gfx_state, bool noop_fs,
-                                   struct radv_shader_debug_info *debug, struct radv_shader_binary **binaries,
-                                   struct radv_shader_debug_info *gs_copy_debug,
-                                   struct radv_shader_binary **gs_copy_binary);
+void radv_graphics_shaders_create(struct radv_device *device, struct vk_pipeline_cache *cache,
+                                  struct radv_shader_stage *stages, const struct radv_graphics_state_key *gfx_state,
+                                  bool skip_cache, bool noop_fs, struct radv_shader **shaders,
+                                  struct radv_shader **gs_copy_shader);
 
 struct radv_vgt_shader_key {
    uint8_t tess : 1;
@@ -179,9 +180,10 @@ struct radv_vgt_shader_key radv_get_vgt_shader_key(const struct radv_device *dev
                                                    const struct radv_shader *gs_copy_shader);
 
 bool radv_needs_null_export_workaround(const struct radv_device *device, const struct radv_shader *ps,
-                                       unsigned custom_blend_mode);
+                                       const struct radv_shader_part *ps_epilog, unsigned custom_blend_mode);
 
-unsigned radv_compute_spi_ps_input(enum amd_gfx_level gfx_level, const struct radv_graphics_state_key *gfx_state,
+unsigned radv_compute_spi_ps_input(const struct radv_compiler_info *compiler_info,
+                                   const struct radv_graphics_state_key *gfx_state,
                                    const struct radv_shader_info *info);
 
 void radv_get_tess_wg_info(const struct radv_compiler_info *compiler_info, const ac_nir_tess_io_info *io_info,

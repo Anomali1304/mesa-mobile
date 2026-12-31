@@ -445,6 +445,12 @@ Core Mesa environment variables
       * - ``ctxroll``
         - Context rolls
         - ``RADV``
+      * - ``gamma``
+        - Dump of the RADV internal BVH and ray history format
+        - ``RADV``
+      * - ``ranges``
+        - Accumulate u_trace tracepoint range durations over multiple frames
+        - ``RADV``
       * - ``rdp``
         - Radeon Developer Panel connection. Implicitly enables ``rgp``.
         - ``RADV``
@@ -572,6 +578,9 @@ Intel driver environment variables
    ``clip``
       emit messages about the clip unit (for old gens, includes the CLIP
       program)
+   ``cmat-convert``
+      lower cooperative matrix conversions and transposes through
+      generic NIR shuffles
    ``color``
       use color in output
    ``cs``
@@ -599,6 +608,8 @@ Intel driver environment variables
       print information about the driver's heaps (ANV only)
    ``hex``
       print instruction hex dump with the disassembly
+   ``internal``
+      include internal shaders in shader dumps and ``mda`` archives
    ``l3``
       emit messages about the new L3 state during transitions
    ``mda``
@@ -918,6 +929,18 @@ Intel driver environment variables
    If none of widths for particular shader stage was specified, then all
    widths are allowed.
 
+.. envvar:: INTEL_SIMD_DEBUG_SRCHASH
+
+   Limits :envvar:`INTEL_SIMD_DEBUG` to shaders with the given source
+   hash, written in ``0x``-prefixed hex (for example ``0x12345678``).
+   All other shaders are compiled as if :envvar:`INTEL_SIMD_DEBUG` were
+   unset.
+
+   Only anv supports this filter. With other Intel drivers, or if the
+   hash is invalid, :envvar:`INTEL_SIMD_DEBUG` applies to no shader. An
+   invalid nonempty value is reported to stderr. An empty value is
+   treated as unset.
+
 .. envvar:: INTEL_THREADS_PER_EU_MIN
 
    Allows the user to specify the minimum number of threads per execution unit (EU).
@@ -974,6 +997,10 @@ Intel driver environment variables
    ``PID`` is the process ID. If directory creation fails, use the current
    directory.
 
+   Archives being written have a unique ``.tmp-XXXXXX`` suffix before
+   ``.mda.tar`` and are renamed to their final names when closed. Incomplete
+   archives keep their temporary names and can still be inspected with ``mda``.
+
 .. envvar:: MDA_PREFIX
 
    Prefix added to the mda.tar filenames generated when using INTEL_DEBUG=mda.
@@ -995,6 +1022,10 @@ Anvil(ANV) driver environment variables
     Print out what dirties descriptors
   ``experimental``
     Enable experimental features
+  ``gfx-dirty``
+    Print out what dirties the graphics state
+  ``gfx-hw-state-dirty``
+    Print out what dirties HW instructions and their reemission
   ``no-gpl``
     Disables `VK_EXT_graphics_pipeline_library` support
   ``no-sparse``
@@ -1432,6 +1463,13 @@ LLVMpipe driver environment variables
 
    Currently not available on Windows.
 
+.. envvar:: LP_ELLIPTICAL_ANISO
+
+   if set to ``true``, place anisotropic filtering taps along the major
+   axis of the pixel footprint ellipse and spread them evenly over it,
+   instead of using the default pattern along the raw screen-space x or y
+   derivative. Defaults to false.
+
 VMware SVGA driver environment variables
 ----------------------------------------
 
@@ -1507,6 +1545,8 @@ RADV driver environment variables
       enable LLVM compiler backend. Only available in debug builds.
    ``allbos``
       force all allocated buffers to be referenced in submissions
+   ``blitinfo``
+      print information about compute shader based meta blits
    ``bo_history``
       dump the BO history to /tmp/radv_bo_history.log after each BO operations
    ``checkir``
@@ -1531,6 +1571,9 @@ RADV driver environment variables
       show GPU-related information
    ``metashaders``
       dump internal meta shaders
+   ``nirdebuginfo``
+      annotate NIR with source locations from the SPIR-V debug information, and
+      dump that annotated source instead of regular NIR when dumping shaders
    ``noatocdithering``
       disable dithering for alpha to coverage
    ``nobinning``
@@ -1541,6 +1584,8 @@ RADV driver environment variables
       disable Delta Color Compression (DCC) on images
    ``nodisplaydcc``
       disable Delta Color Compression (DCC) on displayable images
+   ``nodma``
+      don't use a private SDMA queue for PRIME blits on GFX9+
    ``noeso``
       disable VK_EXT_shader_object
    ``nofastclears``
@@ -1551,8 +1596,6 @@ RADV driver environment variables
       disable VK_EXT_graphics_pipeline_library
    ``nohiz``
       disable HIZ for depthstencil images
-   ``noibchaining``
-      disable chaining IB buffers
    ``nomeshshader``
       disable mesh shader support on GFX10.3+
    ``nongg``
@@ -1629,6 +1672,9 @@ RADV driver environment variables
       between devices
    ``noheap``
       disable VK_EXT_descriptor_heap
+   ``nodgceiv2``
+      always use the compute shader path for device generated commands instead
+      of the EXECUTE_INDIRECT_V2 packet (GFX12)
 
 .. envvar:: RADV_QUEUE_DISABLE
 
@@ -1836,6 +1882,20 @@ RADV driver environment variables
 
    decrease the resolution used for dumping the ray history resolution when capturing
    RRA traces. This allows for dumping every Nth invocation along each dispatch dimension.
+
+.. envvar:: RADV_RRA_TRACE_COPY_AFTER_BUILD
+
+   copy acceleration structures to a separate buffer after each build when
+   capturing RRA traces (enabled by default).
+
+.. envvar:: RADV_BVH_STATS_FILE
+
+   write statistics about every built acceleration structure as CSV to the given file
+
+.. envvar:: RADV_PRINTF_BUFFER_SIZE
+
+   size in bytes of the buffer used for shader printf output (default value is
+   0, which disables shader printf)
 
 .. envvar:: RADV_PROFILE_PSTATE
 
@@ -2495,6 +2555,19 @@ IR3 shader debug environment variables
       Don't use alias.tex
    ``noaliasrt``
       Don't use alias.rt
+
+Earthqaic driver environment variables
+--------------------------------------
+
+.. envvar:: EARTHQAIC_DEBUG
+
+   Debug flags for the Earthqaic driver.
+
+.. envvar:: EARTHQAIC_PATH
+
+   Earthqaic contains build artifacts that are required at runtime. These
+   artifacts are stored in the build directoy: build/src/gallium/drivers/earthqaic.
+   This environment variable overrides the baked-in build directory.
 
 ----
 

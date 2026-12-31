@@ -25,25 +25,32 @@ panvk_ubo_push_src(const struct panvk_descriptor_state *desc_state,
                    const struct panvk_ubo_push_word *w,
                    struct panlib_ubo_word *e)
 {
-   const struct panvk_descriptor_set *set =
-      w->set < MAX_SETS ? desc_state->sets[w->set] : NULL;
-
    e->src = 0;
    e->offset = w->offset;
    e->flags = PANLIB_UBO_WORD_COUNT_ONE;
 
-   if (!set)
+   if (w->set >= MAX_SETS)
       return;
 
    if (w->dyn) {
-      if (w->idx >= MAX_DYNAMIC_BUFFERS || !set->dyn_bufs[w->idx].dev_addr ||
+      /* Dynamic buffers only exist in real descriptor sets */
+      const struct panvk_descriptor_set *set = desc_state->sets[w->set];
+
+      if (!set || w->idx >= MAX_DYNAMIC_BUFFERS ||
+          !set->dyn_bufs[w->idx].dev_addr ||
           (uint64_t)w->offset + 4 > set->dyn_bufs[w->idx].size)
          return;
       e->src = set->dyn_bufs[w->idx].dev_addr +
                desc_state->dyn_buf_offsets[w->set][w->idx] + w->offset;
-   } else if (w->idx < set->desc_count && set->descs.dev) {
-      e->src = set->descs.dev + (uint64_t)w->idx * PANVK_DESCRIPTOR_SIZE;
-      e->flags |= PANLIB_UBO_WORD_FROM_DESC;
+   } else {
+      /* A set, pushed descriptors or a descriptor buffer */
+      const struct panvk_descriptor_table *table =
+         &desc_state->user_descriptor_tables[w->set];
+
+      if (w->idx < table->desc_count && table->dev_addr) {
+         e->src = table->dev_addr + (uint64_t)w->idx * PANVK_DESCRIPTOR_SIZE;
+         e->flags |= PANLIB_UBO_WORD_FROM_DESC;
+      }
    }
 }
 
@@ -66,9 +73,11 @@ panvk_ubo_gather_job(struct panvk_cmd_buffer *cmdbuf)
       return false;
    memset(hdr.cpu, 0, sizeof(struct panlib_ubo_gather));
 
+   const unsigned first_job = batch->vtc_jc.job_index;
    struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
    panlib_ubo_gather(&ctx, panlib_1d(PANLIB_UBO_GATHER_WG_COUNT),
                      PANLIB_BARRIER_NONE, hdr.gpu);
+   batch->overlap_jobs += batch->vtc_jc.job_index - first_job;
    batch->ubo_gather.hdr = hdr.cpu;
    batch->ubo_gather.job_index = batch->vtc_jc.job_index;
    return true;
@@ -229,20 +238,20 @@ panvk_push_inputs(struct panvk_cmd_buffer *cmdbuf,
           a[-1].idx == a->idx)
          continue;
 
-      const struct panvk_descriptor_set *set =
-         a->set < MAX_SETS ? desc_state->sets[a->set] : NULL;
-
-      if (!set) {
+      if (a->set >= MAX_SETS) {
          key[n++] = 0;
       } else if (a->dyn) {
+         const struct panvk_descriptor_set *set = desc_state->sets[a->set];
+
          if (a->idx >= MAX_DYNAMIC_BUFFERS)
             return false;
-         key[n++] = set->dyn_bufs[a->idx].dev_addr +
-                    desc_state->dyn_buf_offsets[a->set][a->idx];
-         key[n++] = set->dyn_bufs[a->idx].size;
+         key[n++] = !set ? 0
+                         : set->dyn_bufs[a->idx].dev_addr +
+                              desc_state->dyn_buf_offsets[a->set][a->idx];
+         key[n++] = !set ? 0 : set->dyn_bufs[a->idx].size;
       } else {
-         key[n++] = set->descs.dev;
-         key[n++] = set->desc_count;
+         key[n++] = desc_state->user_descriptor_tables[a->set].dev_addr;
+         key[n++] = desc_state->user_descriptor_tables[a->set].desc_count;
       }
    }
 

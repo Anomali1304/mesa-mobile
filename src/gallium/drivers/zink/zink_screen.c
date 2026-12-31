@@ -78,6 +78,9 @@ bool zink_tracing = false;
 #if DETECT_OS_APPLE
 /* See the vulkan-loader-rpath meson option for how to specify rpath at build time. */
 #define VK_LIBNAME "@rpath/libvulkan.1.dylib"
+#ifdef ZINK_VULKAN_LOADER_DIR
+#define VK_LIBNAME_ABSOLUTE ZINK_VULKAN_LOADER_DIR "/libvulkan.1.dylib"
+#endif
 #elif defined(HAVE_ANDROID_PLATFORM)
 #define VK_LIBNAME "libvulkan.so"
 #else
@@ -678,8 +681,6 @@ zink_init_shader_caps(struct zink_screen *screen)
             MIN2(screen->info.props.limits.maxPerStageDescriptorStorageImages,
                  ZINK_MAX_SHADER_IMAGES);
       }
-
-      caps->cont_supported = true;
    }
 }
 
@@ -762,9 +763,8 @@ zink_init_screen_caps(struct zink_screen *screen)
       uint32_t modes = BITFIELD_BIT(MESA_PRIM_LINE_STRIP) |
          BITFIELD_BIT(MESA_PRIM_TRIANGLE_STRIP) |
          BITFIELD_BIT(MESA_PRIM_LINE_STRIP_ADJACENCY) |
-         BITFIELD_BIT(MESA_PRIM_TRIANGLE_STRIP_ADJACENCY);
-      if (screen->have_triangle_fans)
-         modes |= BITFIELD_BIT(MESA_PRIM_TRIANGLE_FAN);
+         BITFIELD_BIT(MESA_PRIM_TRIANGLE_STRIP_ADJACENCY) |
+         BITFIELD_BIT(MESA_PRIM_TRIANGLE_FAN);
       if (screen->info.have_EXT_primitive_topology_list_restart) {
          modes |= BITFIELD_BIT(MESA_PRIM_POINTS) |
             BITFIELD_BIT(MESA_PRIM_LINES) |
@@ -778,13 +778,11 @@ zink_init_screen_caps(struct zink_screen *screen)
    }
    {
       uint32_t modes = BITFIELD_MASK(MESA_PRIM_COUNT);
-      if (!screen->have_triangle_fans || !screen->info.feats.features.geometryShader)
+      if (!screen->info.feats.features.geometryShader)
          modes &= ~BITFIELD_BIT(MESA_PRIM_QUADS);
       modes &= ~BITFIELD_BIT(MESA_PRIM_QUAD_STRIP);
       modes &= ~BITFIELD_BIT(MESA_PRIM_POLYGON);
       modes &= ~BITFIELD_BIT(MESA_PRIM_LINE_LOOP);
-      if (!screen->have_triangle_fans)
-         modes &= ~BITFIELD_BIT(MESA_PRIM_TRIANGLE_FAN);
       caps->supported_prim_modes = modes;
    }
 #if defined(MVK_VERSION)
@@ -3797,6 +3795,14 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    u_trace_state_init();
 
    screen->loader_lib = util_dl_open(VK_LIBNAME);
+#ifdef VK_LIBNAME_ABSOLUTE
+   /* Clang's AddressSanitizer interposes dlopen() and resolves @rpath using only
+    * the executable's rpaths, ignoring rpaths set in loaded libraries. Fall back
+    * to the absolute path to work around this.
+    */
+   if (!screen->loader_lib)
+      screen->loader_lib = util_dl_open(VK_LIBNAME_ABSOLUTE);
+#endif
    if (!screen->loader_lib) {
       if (!screen->driver_name_is_inferred)
          mesa_loge("ZINK: failed to load "VK_LIBNAME);
@@ -4019,13 +4025,6 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
 
    if (screen->info.have_EXT_calibrated_timestamps && !check_have_device_time(screen))
       goto fail;
-
-   screen->have_triangle_fans = true;
-#if defined(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME)
-   if (screen->info.have_KHR_portability_subset) {
-      screen->have_triangle_fans = (VK_TRUE == screen->info.portability_subset_feats.triangleFans);
-   }
-#endif // VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME
 
    check_base_requirements(screen);
    util_live_shader_cache_init(&screen->shaders, zink_create_gfx_shader_state, zink_delete_shader_state);

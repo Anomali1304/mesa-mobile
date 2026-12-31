@@ -35,6 +35,17 @@ struct instruction_req {
    unsigned ugpr;
 };
 
+/*
+ * Return the preferred stride for an operand. Even when we can use larger
+ * strides, we prefer smaller due to cycle count penalties on unpacked math.
+ */
+static enum jay_stride
+assumed_stride(jay_shader *shader, jay_inst *I, signed i)
+{
+   return i >= 0 ? jay_src_stride_minmax(shader, I, i, false) :
+                   jay_dst_stride_minmax(shader, I, false);
+}
+
 static struct instruction_req
 analyze_per_inst(jay_shader *shader, unsigned base_split)
 {
@@ -46,7 +57,16 @@ analyze_per_inst(jay_shader *shader, unsigned base_split)
       for (int i = -1; i < I->num_srcs; ++i) {
          jay_def x = i >= 0 ? I->src[i] : I->dst;
          if (!jay_is_null(x)) {
-            unsigned size = util_next_power_of_two(jay_num_values(x));
+            unsigned size = util_next_power_of_two(jay_num_regs(x));
+
+            /* These sometimes need more space due to the extra constraint that
+             * they're not on block boundaries (to avoid falling off the
+             * register file).
+             */
+            if (I->op == JAY_OPCODE_SHUFFLE_UP ||
+                I->op == JAY_OPCODE_SHUFFLE_DOWN) {
+               size *= 2;
+            }
 
             if (x.file == UGPR && i < 0) {
                /* Ensure we have enough GRFs for SENDs with uniform dest &
@@ -62,19 +82,24 @@ analyze_per_inst(jay_shader *shader, unsigned base_split)
                 * changes, we'll need to complicate the partition a bit.
                 */
                if (i >= 0) {
-                  assert(jay_src_stride_minmax(I, i, false) == JAY_STRIDE_4);
-                  assert(jay_src_stride_minmax(I, i, true) == JAY_STRIDE_4);
+                  assert(jay_src_stride_minmax(shader, I, i, false) ==
+                         JAY_STRIDE_4);
+                  assert(jay_src_stride_minmax(shader, I, i, true) ==
+                         JAY_STRIDE_4);
                } else {
-                  assert(jay_dst_stride_minmax(I, false) == JAY_STRIDE_4);
-                  assert(jay_dst_stride_minmax(I, true) == JAY_STRIDE_4);
+                  assert(jay_dst_stride_minmax(shader, I, false) ==
+                         JAY_STRIDE_4);
+                  assert(jay_dst_stride_minmax(shader, I, true) ==
+                         JAY_STRIDE_4);
                }
                local.gpr_split += size;
             } else if (x.file == GPR && i >= 0) {
-               enum jay_stride min_stride = jay_src_stride_minmax(I, i, false);
-               local.gpr[min_stride] += size;
-            } else if (x.file == GPR) {
-               enum jay_stride min_stride = jay_dst_stride_minmax(I, false);
-               local.gpr[min_stride] += size;
+               local.gpr[assumed_stride(shader, I, i)] +=
+                  MAX2(size, jay_src_alignment(shader, I, i));
+            } else if (x.file == GPR && I->op != JAY_OPCODE_UNPACK) {
+               /* Unpack will get coalesced away into the stride-4 region */
+               local.gpr[assumed_stride(shader, I, i)] +=
+                  MAX2(size, jay_dst_alignment(shader, I));
             }
          }
       }
@@ -200,19 +225,19 @@ register_limit(jay_shader *s,
 {
    /* If testing spilling, set limit tightly. */
    if (jay_debug & JAY_DBG_SPILL) {
-      /* UGPR spilling needs 1 extra register throughout the program but 2
-       * extra registers right at the beginning with all the preloading.
+      /* UGPR spilling needs 1 extra 32-bit register throughout the program but
+       * 2 extra registers right at the beginning with all the preloading.
        */
       struct instruction_req req = analyze_per_inst(s, base_split);
       limit =
-         file == UGPR ? req.ugpr + 1 : req.gpr[0] + req.gpr[1] + req.gpr[2];
+         file == UGPR ? req.ugpr + 2 : req.gpr[0] + req.gpr[1] + req.gpr[2];
 
       jay_foreach_function(s, f) {
          jay_foreach_preload(f, I) {
             if (I->dst.file == file) {
-               uint32_t max = jay_preload_reg(I) +
-                              jay_num_values(I->dst) +
-                              (file == GPR ? 0 : 2);
+               uint32_t max = (jay_preload_reg(I) * 2) +
+                              jay_num_regs(I->dst) +
+                              (file == GPR ? 0 : 4);
                limit = MAX2(limit, max);
             }
          }
@@ -349,7 +374,7 @@ jay_partition_grf(jay_shader *shader)
     */
    unsigned demand[JAY_NUM_GRF_FILES] = { 0 };
    struct instruction_req instr_req = analyze_per_inst(shader, base_split);
-   unsigned max_ugpr = shader->devinfo->ver >= 20 ? 64 : 96;
+   unsigned max_ugpr = shader->devinfo->ver >= 20 ? 128 : 192;
    unsigned ugpr_limit =
       register_limit(shader, UGPR, max_ugpr * ugpr_per_grf, base_split);
    unsigned hw_flags = jay_num_flags(shader);
@@ -361,9 +386,9 @@ jay_partition_grf(jay_shader *shader)
       jay_calculate_register_demands(f);
 
       jay_spill(f, FLAG, UGPR, flag_limit);
-      jay_spill(f, UGPR, GPR, ugpr_limit);
+      jay_spill(f, UGPR, GPR, DIV_ROUND_UP(ugpr_limit, 2));
 
-      assert(f->demand[UGPR] <= ugpr_limit);
+      assert(f->demand[UGPR] <= DIV_ROUND_UP(ugpr_limit, 2));
 
       demand[GPR] = MAX2(demand[GPR], f->demand[GPR]);
       demand[UGPR] = MAX2(demand[UGPR], f->demand[UGPR]);
@@ -375,12 +400,13 @@ jay_partition_grf(jay_shader *shader)
     */
    jay_foreach_preload(jay_shader_get_entrypoint(shader), I) {
       unsigned end = jay_preload_reg(I) + jay_num_values(I->dst);
-      unsigned extra = I->dst.file == UGPR ? shader->dispatch_width : 0;
+      unsigned extra = I->dst.file == UGPR ?
+         shader->dispatch_width + eot_u * ugpr_per_grf : 0;
       assert(I->dst.file < JAY_NUM_GRF_FILES);
       demand[I->dst.file] = MAX2(demand[I->dst.file], end + extra);
    }
 
-   unsigned split_4 = instr_req.gpr_split * grf_per_gpr;
+   unsigned split_4 = (instr_req.gpr_split * grf_per_gpr) / 2;
    unsigned uniform_grfs, nonuniform_grfs, hw_grfs;
    unsigned spilling_grfs = 0, mem_slots = 0;
    unsigned special_4 = payload_4[0] + payload_4[1] + eot_4 + split_4;
@@ -391,7 +417,8 @@ jay_partition_grf(jay_shader *shader)
    unsigned min_grf[JAY_NUM_STRIDES] = {};
    unsigned min_grf_for_gprs = 0;
    for (unsigned i = 0; i < JAY_NUM_STRIDES; ++i) {
-      min_grf[i] = align(instr_req.gpr[i] * grf_per_gpr, increment[i]);
+      min_grf[i] =
+         align(DIV_ROUND_UP(instr_req.gpr[i] * grf_per_gpr, 2), increment[i]);
       min_grf_for_gprs += min_grf[i];
    }
 
@@ -400,8 +427,8 @@ jay_partition_grf(jay_shader *shader)
     */
    unsigned min_ugprs = special_u * ugpr_per_grf;
    unsigned max_ugpr_block = MAX3(payload_u[0], payload_u[1], eot_u);
-   if (instr_req.ugpr > max_ugpr_block * ugpr_per_grf) {
-      min_ugprs += instr_req.ugpr;
+   if (instr_req.ugpr > max_ugpr_block * ugpr_per_grf * 2) {
+      min_ugprs += DIV_ROUND_UP(instr_req.ugpr, 2);
    }
 
    unsigned estimate_nonunif_grf =
@@ -429,10 +456,17 @@ jay_partition_grf(jay_shader *shader)
       /* We want to determine a good GPR/UGPR split by the demand calculation.
        * At minimum we need to not spill UGPRs, but if GPR pressure is low we
        * want to take extra UGPRs to reduce shuffling.
+       *
+       * TODO: There is a LOT of room for improvement in this heuristic. We
+       * should revisit and experiment.
        */
-      unsigned bonus_grfs = 4 * grf_per_gpr;
-      if ((uniform_grfs + estimate_nonunif_grf + bonus_grfs) <= hw_grfs) {
-         uniform_grfs += bonus_grfs;
+      if (estimate_nonunif_grf == 0) {
+         uniform_grfs = hw_grfs;
+      } else {
+         unsigned bonus_grfs = 4 * grf_per_gpr;
+         if ((uniform_grfs + estimate_nonunif_grf + bonus_grfs) <= hw_grfs) {
+            uniform_grfs += bonus_grfs;
+         }
       }
 
       /* Finally, we need to snap to GPR bounds */
@@ -466,15 +500,25 @@ jay_partition_grf(jay_shader *shader)
     * those GRFs by stride. This does not affect spilling but it has a
     * significant effect on moves inserted by RA. We use a simple heuristic to
     * pick a balanced partition: give each stride GRFs proportionate to the
-    * number of SSA defs with that associated stride, plus a slight bias towards
-    * 32-bit to avoid divsion by zero. This reflects our intuition that shaders
-    * heavy on 16-bit (or 64-bit) arithmetic should have more 16-bit (or 64-bit)
-    * registers overall.
+    * number of SSA defs with that associated stride.  This reflects our
+    * intuition that shaders heavy on 16-bit (or 64-bit) arithmetic should have
+    * more 16-bit (or 64-bit) registers overall.
     */
-   unsigned counts[3] = { [JAY_STRIDE_4] = 1 };
+   unsigned counts[3] = { 0 };
    jay_foreach_inst_in_shader(shader, block, I) {
-      if (I->dst.file == GPR) {
-         counts[jay_dst_stride_minmax(I, false)] += jay_num_values(I->dst);
+      if (I->dst.file == GPR && I->op != JAY_OPCODE_UNPACK) {
+         if (I->type == JAY_TYPE_F16) {
+            /* Give fp16 more breathing room given the constraints on it */
+            counts[JAY_STRIDE_2] += jay_num_regs(I->dst) * 4;
+         } else if (jay_type_size_bits(I->type) <= 16) {
+            /* Distribute int16 across the strides */
+            counts[JAY_STRIDE_2] += jay_num_regs(I->dst);
+            counts[JAY_STRIDE_4] += jay_num_regs(I->dst);
+         } else if (jay_type_size_bits(I->type) == 64) {
+            counts[JAY_STRIDE_8] += jay_num_regs(I->dst) * 2;
+         } else {
+            counts[JAY_STRIDE_4] += jay_num_regs(I->dst) * 2;
+         }
       }
    }
 
@@ -482,11 +526,12 @@ jay_partition_grf(jay_shader *shader)
     * length can't fit in any single existing block, we will need a new block
     * for it.
     */
-   unsigned req_grf4 = instr_req.gpr[JAY_STRIDE_4] * grf_per_gpr;
+   unsigned req_grf4 =
+      DIV_ROUND_UP(instr_req.gpr[JAY_STRIDE_4] * grf_per_gpr, 2);
    min_grf[JAY_STRIDE_4] = special_4;
 
    if (req_grf4 > MAX3(payload_4[0], payload_4[1], eot_4)) {
-      min_grf[JAY_STRIDE_4] += req_grf4;
+      min_grf[JAY_STRIDE_4] += align(req_grf4, increment[JAY_STRIDE_4]);
    }
 
    unsigned picked_grf[JAY_NUM_STRIDES] = {}, total = 0;
@@ -501,7 +546,7 @@ jay_partition_grf(jay_shader *shader)
 
    /* Proportionally assign remaining space */
    if (total < nonuniform_grfs) {
-      unsigned denom_i = counts[0] + counts[1] + counts[2];
+      unsigned denom_i = MAX2(counts[0] + counts[1] + counts[2], 1);
       float factor = (nonuniform_grfs - total) / ((float) denom_i);
       for (unsigned i = 0; i < JAY_NUM_STRIDES; ++i) {
          unsigned ideal = counts[i] * factor;
@@ -548,7 +593,7 @@ jay_partition_grf(jay_shader *shader)
    };
 
    shader->num_regs[FLAG] = hw_flags;
-   shader->num_regs[J_ADDRESS] = 1;
+   shader->num_regs[J_ADDRESS] = 2;
 
    build_partition(shader, hw_grfs, reserve_acc01, blocks, ARRAY_SIZE(blocks));
 

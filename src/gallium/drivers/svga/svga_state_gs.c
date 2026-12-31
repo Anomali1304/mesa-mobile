@@ -17,39 +17,6 @@
 #include "svga_streamout.h"
 #include "svga_format.h"
 
-/**
- * If we fail to compile a geometry shader we'll use a dummy/fallback shader
- * that simply emits the incoming vertices.
- */
-static const struct tgsi_token *
-get_dummy_geometry_shader(void)
-{
-   //XXX
-   return NULL;
-}
-
-
-struct svga_shader_variant *
-svga_get_compiled_dummy_geometry_shader(struct svga_context *svga,
-                                        struct svga_shader *shader,
-                                        const struct svga_compile_key *key)
-{
-   const struct tgsi_token *dummy = get_dummy_geometry_shader();
-   struct svga_shader_variant *variant;
-   struct svga_geometry_shader *gs = (struct svga_geometry_shader *)shader;
-
-   if (!dummy)
-      return NULL;
-
-   FREE((void *) gs->base.tokens);
-   gs->base.tokens = dummy;
-   svga_tgsi_scan_shader(&gs->base);
-   variant = svga_tgsi_compile_shader(svga, shader, key);
-
-   return variant;
-}
-
-
 static void
 make_gs_key(struct svga_context *svga, struct svga_compile_key *key)
 {
@@ -71,6 +38,7 @@ make_gs_key(struct svga_context *svga, struct svga_compile_key *key)
 
    key->gs.writes_psize = gs->base.info.writes_psize;
    key->gs.wide_point = gs->wide_point;
+   key->gs.aa_point = svga->curr.rast->templ.point_smooth;
    key->gs.writes_viewport_index = gs->base.info.writes_viewport_index;
    if (key->gs.writes_viewport_index) {
       key->gs.num_prescale = svga->state.hw_clear.num_prescale;
@@ -78,6 +46,10 @@ make_gs_key(struct svga_context *svga, struct svga_compile_key *key)
       key->gs.num_prescale = 1;
    }
    key->sprite_coord_enable = svga->curr.rast->templ.sprite_coord_enable;
+   if ((svga->curr.fs && svga->curr.fs->base.info.uses_pcoord) ||
+       key->gs.aa_point)
+      key->sprite_coord_enable |= 0x1;
+
    key->sprite_origin_lower_left = (svga->curr.rast->templ.sprite_coord_mode
                                     == PIPE_SPRITE_COORD_LOWER_LEFT);
 

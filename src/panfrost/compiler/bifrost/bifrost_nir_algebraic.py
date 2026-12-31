@@ -47,6 +47,38 @@ opt_mediump_compare += [
      ('f2f32', ('bcsel', a, ('f2f16', b), c))),
 ]
 
+# A select with one widened half and only a narrowing consumer can select
+# halves directly. The other input often folds the conversion into its FMA.
+# Run before vectorization so adjacent selects can share an instruction.
+# Keep half round trips if they must flush subnormals (as for fcanonicalize).
+can_narrow = ('!nir_is_denorm_flush_to_zero(info->float_controls_execution_mode, 16)'
+              ' && !pan_env_flag("PAN_NO_NARROW_SELECT")')
+opt_mediump_compare += [
+    (('f2f16', ('bcsel(is_used_once)', a, 'b@32', ('f2f32', 'c@16'))),
+     ('bcsel', a, ('f2f16', b), c), can_narrow),
+    (('f2f16', ('bcsel(is_used_once)', a, ('f2f32', 'b@16'), 'c@32')),
+     ('bcsel', a, b, ('f2f16', c)), can_narrow),
+    (('f2f16', ('f2f32', 'a@16')), a, can_narrow),
+]
+
+# A mediump product that only 32-bit sums read is not fused by nir_opt_algebraic
+# because of the conversion in between. An FMA.f32 reads halves for free, so this
+# saves the multiplication. Products are pairs already, each half has a sum.
+mediump_product = ('fmul@16(bi_is_only_used_by_wide_fadd)', a, b)
+opt_mediump_fuse = [
+    (('fadd@32(contract)', ('f2f32', mediump_product), c),
+     ('ffma', ('f2f32', a), ('f2f32', b), c)),
+    (('fadd@32(contract)', ('fneg', ('f2f32', mediump_product)), c),
+     ('ffma', ('fneg', ('f2f32', a)), ('f2f32', b), c)),
+    (('fadd@32(contract)', ('f2f32', ('fneg', mediump_product)), c),
+     ('ffma', ('fneg', ('f2f32', a)), ('f2f32', b), c)),
+    # Other readers need the product in 32 bits as an instruction of its own (a
+    # select, a texture coordinate, an exponent, a clamp). The FMA.f32 gives
+    # them that at once, and takes the clamp.
+    (('f2f32', ('fmul@16(contract,bi_is_only_widened_at_a_cost)', a, b)),
+     ('fmul', ('f2f32', a), ('f2f32', b))),
+]
+
 opt_mediump_late = [
     (('f2f16', ('f2f32', 'a@16')), a),
 ]
@@ -171,6 +203,8 @@ SHIFTS = [
     ('ishl', 'lshift'),
     ('ushr', 'rshift'),
     ('ishr', 'arshift'),
+    ('urol', 'lrot'),
+    ('uror', 'rrot'),
 ]
 
 for (ns, ps), lop in itertools.product(SHIFTS, LOPS):
@@ -287,11 +321,14 @@ def run():
     import nir_algebraic  # pylint: disable=import-error
 
     print('#include "bifrost_nir.h"')
+    print('#include "panfrost/lib/pan_env.h"')
 
     print(nir_algebraic.AlgebraicPass("bifrost_nir_opt_boolean_bitwise",
                                       opt_bool_bitwise).render())
     print(nir_algebraic.AlgebraicPass("bifrost_nir_opt_mediump_compare",
                                       opt_mediump_compare).render())
+    print(nir_algebraic.AlgebraicPass("bifrost_nir_opt_mediump_fuse",
+                                      opt_mediump_fuse).render())
     print(nir_algebraic.AlgebraicPass("bifrost_nir_opt_mediump_late",
                                       opt_mediump_late).render())
     print(nir_algebraic.AlgebraicPass("bifrost_nir_lower_algebraic_late",

@@ -1289,16 +1289,7 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
    const struct panvk_shader_desc_info *fs_desc_info =
       fs ? &cmdbuf->state.gfx.fs.shader->desc_info : NULL;
 
-   uint32_t used_set_mask =
-      vs_desc_info->used_set_mask | (fs ? fs_desc_info->used_set_mask : 0);
-
-   if (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, VS) ||
-       gfx_state_dirty(cmdbuf, FS)) {
-      result = panvk_per_arch(cmd_prepare_push_descs)(cmdbuf, desc_state,
-                                                      used_set_mask);
-      if (result != VK_SUCCESS)
-         return result;
-   }
+   desc_state->push_set.consumed = true;
 
    if (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, VS)) {
       result = panvk_per_arch(cmd_prepare_shader_desc_tables)(
@@ -1947,6 +1938,7 @@ panvk_per_arch(CmdEndRendering2KHR)(
       panvk_per_arch(cmd_close_batch)(cmdbuf);
       cmdbuf->cur_batch = NULL;
       panvk_per_arch(cmd_meta_resolve_attachments)(cmdbuf);
+      cmdbuf->state.gfx.render.view_mask = 0;
    }
 }
 
@@ -3313,13 +3305,8 @@ prepare_draw_v9(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       &cmdbuf->state.gfx.vs.shader->desc_info;
    const struct panvk_shader_desc_info *fs_desc_info =
       fs ? &get_fs(cmdbuf)->desc_info : NULL;
-   uint32_t used_set_mask =
-      vs_desc_info->used_set_mask | (fs ? fs_desc_info->used_set_mask : 0);
 
-   result = panvk_per_arch(cmd_prepare_push_descs)(
-      cmdbuf, &cmdbuf->state.gfx.desc_state, used_set_mask);
-   if (result != VK_SUCCESS)
-      return result;
+   cmdbuf->state.gfx.desc_state.push_set.consumed = true;
 
    /* Driver sets + resource tables for both stages. */
    /* emit_vs_attrib() folds vi.base_instance * stride into every
@@ -4006,11 +3993,7 @@ prepare_tess_descs_v9(struct panvk_cmd_buffer *cmdbuf)
    const struct panvk_shader *tcs = gfx->tess.tcs;
    VkResult result;
 
-   result = panvk_per_arch(cmd_prepare_push_descs)(
-      cmdbuf, &gfx->desc_state,
-      input_vs->desc_info.used_set_mask | tcs->desc_info.used_set_mask);
-   if (result != VK_SUCCESS)
-      return result;
+   gfx->desc_state.push_set.consumed = true;
 
    result = prepare_vs_driver_set(cmdbuf, input_vs, &gfx->tess.vs_desc, 1);
    if (result != VK_SUCCESS)
@@ -4370,14 +4353,7 @@ prepare_gs_descs_v9(struct panvk_cmd_buffer *cmdbuf,
    const struct panvk_shader *gs = gfx->gs.shader;
    VkResult result;
 
-   uint32_t used_sets = input_vs->desc_info.used_set_mask;
-   u_foreach_bit(v, variants)
-      used_sets |= gs->gs.cs_desc_info[v].used_set_mask;
-
-   result = panvk_per_arch(cmd_prepare_push_descs)(cmdbuf, &gfx->desc_state,
-                                                   used_sets);
-   if (result != VK_SUCCESS)
-      return result;
+   gfx->desc_state.push_set.consumed = true;
 
    result = prepare_vs_driver_set(cmdbuf, input_vs, &gfx->tess.vs_desc, 1);
    if (result != VK_SUCCESS)
@@ -4986,10 +4962,7 @@ launch_xfb_only_v9(struct panvk_cmd_buffer *cmdbuf,
 
    panvk_per_arch(cmd_prepare_draw_sysvals)(cmdbuf, &draw->info, NULL);
 
-   if (panvk_per_arch(cmd_prepare_push_descs)(
-          cmdbuf, &gfx->desc_state, gfx->vs.shader->desc_info.used_set_mask) !=
-       VK_SUCCESS)
-      return;
+   gfx->desc_state.push_set.consumed = true;
 
    if (prepare_vs_driver_set(cmdbuf, gfx->vs.shader, &gfx->vs.desc, 1) !=
        VK_SUCCESS)
@@ -5035,10 +5008,9 @@ launch_tes_xfb_v9(struct panvk_cmd_buffer *cmdbuf,
    }
    gfx->sysvals.xfb.num_vertices = 0;
 
-   VkResult result = panvk_per_arch(cmd_prepare_push_descs)(
-      cmdbuf, &gfx->desc_state, tes->desc_info.used_set_mask);
-   if (result != VK_SUCCESS)
-      return result;
+   VkResult result;
+
+   gfx->desc_state.push_set.consumed = true;
 
    result = prepare_vs_driver_set(cmdbuf, tes, &gfx->tess.vs_desc, 1);
    if (result != VK_SUCCESS)
@@ -5297,6 +5269,16 @@ panvk_cmd_draw_v9_layer(struct panvk_cmd_buffer *cmdbuf,
    if (draw->info.layer_id == 0 && launch_xfb_v9(cmdbuf, draw) != VK_SUCCESS)
       return;
 
+   /* From here on only this draw and its indirect helper are queued. */
+   const unsigned first_overlap_job = batch->vtc_jc.job_index;
+   const struct panvk_shader_variant *overlap_vs =
+      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+   const struct panvk_shader_variant *overlap_fs =
+      panvk_shader_only_variant(get_fs(cmdbuf));
+   batch->vtx_blocks |=
+      overlap_vs->info.writes_global || overlap_vs->fau.reads_images;
+   batch->frag_writes |= overlap_fs && overlap_fs->info.writes_global;
+
    /* Indirect draws: the counts are not known at record time, so the job is
     * built with placeholders, parked as NOT_STARTED so the hardware cannot run
     * it yet, and a helper kernel then overwrites the count fields from the
@@ -5479,6 +5461,7 @@ panvk_cmd_draw_v9_layer(struct panvk_cmd_buffer *cmdbuf,
    }
 
 indirect_chain_done:
+   batch->overlap_jobs += batch->vtc_jc.job_index - first_overlap_job;
 
    /* PATCH DEBUG v9 (sementara): sesudah pan_jc_add_job, jadi Job Header
     * sudah terisi. Lihat komentar di panvk_debug_dump_malloc_vertex_job(). */

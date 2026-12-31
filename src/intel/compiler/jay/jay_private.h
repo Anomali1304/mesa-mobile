@@ -25,23 +25,23 @@ extern int jay_debug;
 
 struct jay_fs_perprim_data {
    int32_t per_primitive_offsets[VARYING_SLOT_MAX];
-   const struct brw_mue_map *mue;
 };
 
-bool jay_nir_lower_bool(nir_shader *nir);
+bool jay_nir_lower_bool(nir_shader *nir, unsigned flag_width);
 bool jay_nir_lower_algebraic(nir_shader *nir, unsigned verx10);
 bool jay_nir_lower_bfloat_math(nir_shader *nir);
 
 void jay_populate_shader_info(const struct intel_device_info *devinfo,
-                              nir_shader *nir,
                               struct intel_shader_info *info,
-                              union brw_any_prog_key *key,
+                              const struct jay_compile_params *params,
                               struct jay_fs_perprim_data *fs_perprim);
 void jay_process_nir(const struct intel_device_info *devinfo,
                      const struct jay_compile_params *params,
                      struct jay_fs_perprim_data *fs_perprim,
                      struct intel_shader_info *info);
-unsigned jay_select_simd(const struct intel_device_info *, nir_shader *nir);
+unsigned jay_select_simd(const struct intel_device_info *,
+                         nir_shader *nir,
+                         uint8_t simd_override);
 void jay_process_nir_for_simd(const struct intel_device_info *devinfo,
                               const struct jay_compile_params *params,
                               unsigned simd_width,
@@ -58,7 +58,7 @@ void jay_spill(jay_function *func,
                unsigned limit);
 void jay_partition_grf(jay_shader *shader);
 void jay_print_partition(FILE *fp, jay_shader *s);
-void jay_register_allocate(jay_shader *s);
+bool jay_register_allocate(jay_shader *s);
 void jay_assign_flags(jay_shader *s);
 void jay_assign_accumulators(jay_shader *s);
 
@@ -107,6 +107,7 @@ void jay_opt_postra_vectorize(jay_shader *s);
 void jay_schedule(jay_shader *s);
 
 void jay_lower_flags(jay_shader *s);
+void jay_lower_to_16b(jay_shader *s);
 void jay_lower_pre_ra(jay_shader *s);
 void jay_lower_post_ra(jay_shader *s);
 void jay_lower_helpers(jay_shader *s);
@@ -128,6 +129,8 @@ gen_pipe jay_inst_exec_pipe(const struct intel_device_info *devinfo,
 
 unsigned jay_latency(jay_shader *s, jay_inst *I, bool bias_acc);
 unsigned jay_estimate_cycles(jay_function *f);
+
+unsigned jay_reg_offset_B(jay_shader *s, const jay_inst *I, signed idx);
 
 intel_shader_bin *jay_to_binary(jay_shader *s,
                                 void *const_data,

@@ -91,6 +91,14 @@ bi_instr_uses_helpers(bi_instr *I)
    case BI_OPCODE_WMASK:
       /* Helpers are needed to implement voting in fragment shaders. */
       return true;
+   case BI_OPCODE_DELTA_X_F32:
+   case BI_OPCODE_DELTA_Y_F32:
+   case BI_OPCODE_DELTA_X_V2F16:
+   case BI_OPCODE_DELTA_Y_V2F16:
+   case BI_OPCODE_DAVG_X_F32:
+   case BI_OPCODE_DAVG_Y_F32:
+   case BI_OPCODE_DAVG_X_V2F16:
+   case BI_OPCODE_DAVG_Y_V2F16:
    case BI_OPCODE_CLPER_I32:
    case BI_OPCODE_CLPER_OLD_I32:
       /* Fragment shaders require helpers to implement derivatives.
@@ -108,7 +116,8 @@ bi_add_branch_compare_values(const bi_instr *I, BITSET_WORD *deps)
    case BI_OPCODE_BRANCHZI:
    case BI_OPCODE_BRANCHC_I16:
    case BI_OPCODE_BRANCHC_I32:
-      BITSET_SET(deps, I->src[0].value);
+      if (bi_is_ssa(I->src[0]))
+         BITSET_SET(deps, I->src[0].value);
       break;
    case BI_OPCODE_BRANCH_F16:
    case BI_OPCODE_BRANCH_F32:
@@ -126,8 +135,10 @@ bi_add_branch_compare_values(const bi_instr *I, BITSET_WORD *deps)
    case BI_OPCODE_BRANCHZ_S32:
    case BI_OPCODE_BRANCHZ_U16:
    case BI_OPCODE_BRANCHZ_U32:
-      BITSET_SET(deps, I->src[0].value);
-      BITSET_SET(deps, I->src[1].value);
+      if (bi_is_ssa(I->src[0]))
+         BITSET_SET(deps, I->src[0].value);
+      if (bi_is_ssa(I->src[1]))
+         BITSET_SET(deps, I->src[1].value);
       break;
    default:
       break;
@@ -225,7 +236,7 @@ bi_helper_block_update(BITSET_WORD *deps, bi_block *block)
 
    bi_foreach_instr_in_block_rev(block, I) {
       /* If a destination is required by helper invocation... */
-      bi_foreach_dest(I, d) {
+      bi_foreach_ssa_dest(I, d) {
          if (!BITSET_TEST(deps, I->dest[d].value))
             continue;
 
@@ -252,7 +263,8 @@ bi_is_tls_store(const bi_instr *I)
 void
 bi_analyze_helper_requirements(bi_context *ctx)
 {
-   BITSET_WORD *deps = calloc(sizeof(BITSET_WORD), ctx->ssa_alloc);
+   BITSET_WORD *deps =
+      calloc(sizeof(BITSET_WORD), BITSET_WORDS(ctx->ssa_alloc));
 
    /* Initialize with the sources of instructions consuming
     * derivatives and the sources of conditional branch instructions */
@@ -282,7 +294,7 @@ bi_analyze_helper_requirements(bi_context *ctx)
 
       bool exec = false;
 
-      bi_foreach_dest(I, d)
+      bi_foreach_ssa_dest(I, d)
          exec |= BITSET_TEST(deps, I->dest[d].value);
 
       I->skip = !exec;

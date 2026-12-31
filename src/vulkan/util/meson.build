@@ -72,6 +72,11 @@ files_vulkan_util = files(
   'vk_util.c',
 )
 
+# vk_async_event requires either Win32 events or eventfd
+if host_machine.system() == 'windows' or cc.has_header('sys/eventfd.h')
+  files_vulkan_util += files('vk_async_event.c')
+endif
+
 vk_dispatch_table = custom_target(
   'vk_dispatch_table',
   input : ['vk_dispatch_table_gen.py', vk_api_xml],
@@ -126,7 +131,7 @@ libvulkan_util = static_library(
   'vulkan_util',
   [files_vulkan_util, vk_dispatch_table, vk_enum_to_str,
    vk_struct_type_cast, vk_extensions],
-  include_directories : [inc_include, inc_src],
+  include_directories : [inc_include, inc_src, '.'],
   dependencies : [vulkan_wsi_deps, idep_mesautil, idep_nir_headers],
   c_args : [c_msvc_compat_args, soong_compat_c_args],
   gnu_symbol_visibility : 'hidden',

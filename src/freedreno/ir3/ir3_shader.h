@@ -975,6 +975,7 @@ struct ir3_shader_variant {
          unsigned req_local_mem;
          bool force_linear_dispatch;
          bool round_robin_mode;
+         bool writes_3d_image;
          uint32_t local_invocation_id;
          uint32_t work_group_id;
       } cs;
@@ -1500,6 +1501,51 @@ ir3_shader_branchstack_hw(const struct ir3_shader_variant *v)
       return v->branchstack;
 
    return align(MIN2(v->branchstack, v->compiler->max_branchstack), 2);
+}
+
+/* Z column order (SP_CS_WGE_CNTL.WORKGROUPRASTORDERZFIRSTEN) launches all
+ * workgroups along z of one (x, y) back to back, which keeps data shared by
+ * neighbouring slices in the cache. When writing a 3D image, launching slice by
+ * slice gives better cache locality if a workgroup spans several slices, or if
+ * a slice is small. num_groups is NULL when it is not known.
+ */
+static inline bool
+ir3_cs_z_column_order(const struct ir3_shader_variant *v,
+                      const uint16_t *local_size, const uint32_t *num_groups)
+{
+   if (!v->cs.writes_3d_image)
+      return true;
+   if (local_size[2] > 1)
+      return false;
+   if (!num_groups)
+      return true;
+
+   /* Assuming the CS reads some data per invocation shared across z, a larger
+    * slice reads more than the cache holds, and z column order keeps that data
+    * cached.
+    */
+   uint64_t slice_size =
+      (uint64_t)num_groups[0] * local_size[0] * num_groups[1] * local_size[1];
+   return slice_size > 16384;
+}
+
+/* The GPU launches workgroups in tiles of WGTILEWIDTH x WGTILEHEIGHT
+ * workgroups. Without z column order, pick the smallest tile height that
+ * makes a tile a multiple of 16 invocations tall, i.e. 16 / gcd(local_size_y, 16).
+ * When invocations map to texels, tiles then line up with UBWC macrotiles,
+ * which are 16 texels tall for most formats. The blob does the same.
+ */
+static inline unsigned
+ir3_cs_wg_tile_height(unsigned local_size_y, bool z_column_order)
+{
+   assert(local_size_y > 0);
+   if (z_column_order) {
+      return (local_size_y % 8 == 0)   ? 3
+             : (local_size_y % 4 == 0) ? 5
+             : (local_size_y % 2 == 0) ? 9
+                                       : 17;
+   }
+   return 16 >> MIN2(ffs(local_size_y) - 1, 4);
 }
 
 ENDC;

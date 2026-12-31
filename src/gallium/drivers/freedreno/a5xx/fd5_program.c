@@ -137,11 +137,12 @@ emit_stream_out(struct fd_ringbuffer *ring, const struct ir3_shader_variant *v,
 
    OUT_PKT7(ring, CP_CONTEXT_REG_BUNCH, 12 + (2 * ARRAY_SIZE(prog)));
    OUT_RING(ring, REG_A5XX_VPC_SO_BUF_CNTL);
-   OUT_RING(ring, A5XX_VPC_SO_BUF_CNTL_ENABLE |
-                     COND(strmout->stride[0] > 0, A5XX_VPC_SO_BUF_CNTL_BUF0) |
-                     COND(strmout->stride[1] > 0, A5XX_VPC_SO_BUF_CNTL_BUF1) |
-                     COND(strmout->stride[2] > 0, A5XX_VPC_SO_BUF_CNTL_BUF2) |
-                     COND(strmout->stride[3] > 0, A5XX_VPC_SO_BUF_CNTL_BUF3));
+   /* Without a GS, everything is in stream 0. */
+   OUT_RING(ring, A5XX_VPC_SO_BUF_CNTL_STREAM_ENABLE(0x1) |
+                     COND(strmout->stride[0] > 0, A5XX_VPC_SO_BUF_CNTL_BUF0_STREAM(1)) |
+                     COND(strmout->stride[1] > 0, A5XX_VPC_SO_BUF_CNTL_BUF1_STREAM(1)) |
+                     COND(strmout->stride[2] > 0, A5XX_VPC_SO_BUF_CNTL_BUF2_STREAM(1)) |
+                     COND(strmout->stride[3] > 0, A5XX_VPC_SO_BUF_CNTL_BUF3_STREAM(1)));
    OUT_RING(ring, REG_A5XX_VPC_SO_BUFFER_STRIDE(0));
    OUT_RING(ring, strmout->stride[0]);
    OUT_RING(ring, REG_A5XX_VPC_SO_BUFFER_STRIDE(1));
@@ -150,8 +151,8 @@ emit_stream_out(struct fd_ringbuffer *ring, const struct ir3_shader_variant *v,
    OUT_RING(ring, strmout->stride[2]);
    OUT_RING(ring, REG_A5XX_VPC_SO_BUFFER_STRIDE(3));
    OUT_RING(ring, strmout->stride[3]);
-   OUT_RING(ring, REG_A5XX_VPC_SO_CNTL);
-   OUT_RING(ring, A5XX_VPC_SO_CNTL_ENABLE);
+   OUT_RING(ring, REG_A5XX_VPC_SO_MAPPING_WPTR);
+   OUT_RING(ring, A5XX_VPC_SO_MAPPING_WPTR_RESET);
    for (unsigned i = 0; i < ARRAY_SIZE(prog); i++) {
       OUT_RING(ring, REG_A5XX_VPC_SO_PROG);
       OUT_RING(ring, prog[i]);
@@ -496,8 +497,7 @@ fd5_program_emit(struct fd_context *ctx, struct fd_ringbuffer *ring,
           * unset it, so that's not the trick.
           */
          0x2 |
-         A5XX_SP_VS_CTRL_REG0_BRANCHSTACK(ir3_shader_branchstack_hw(s[VS].v)) |
-         COND(s[VS].v->need_pixlod, A5XX_SP_VS_CTRL_REG0_PIXLODENABLE));
+         A5XX_SP_VS_CTRL_REG0_BRANCHSTACK(ir3_shader_branchstack_hw(s[VS].v)));
 
    struct vs_link vl;
    link_vs(emit, s, &vl);

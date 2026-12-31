@@ -19,6 +19,7 @@
 #include "util/bitset.h"
 #include "util/list.h"
 #include "util/macros.h"
+#include "util/os_time.h"
 #include "util/ralloc.h"
 
 #include <assert.h>
@@ -809,8 +810,8 @@ static pco_instr *trans_flush_tile_buffer(trans_ctx *tctx,
 
    pco_ref burst_len = pco_ref_new_ssa32(tctx->func);
    unsigned range = nir_intrinsic_range(intr);
-   assert(range <= 1024);
-   if (range == 1024)
+   assert(range <= ROGUE_MAX_REG_BURST_LEN);
+   if (range == ROGUE_MAX_REG_BURST_LEN)
       range = 0;
 
    pco_movi32(&tctx->b, burst_len, pco_ref_imm32(range));
@@ -2916,11 +2917,29 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       assert(tctx->stage == MESA_SHADER_FRAGMENT);
       assert(tctx->shader->data.fs.meta.count > 0);
 
-      return pco_mov(&tctx->b,
-                     dest,
-                     pco_ref_hwreg(tctx->shader->data.fs.meta.start,
-                                   PCO_REG_CLASS_SHARED));
+      instr = pco_mov(&tctx->b,
+                      dest,
+                      pco_ref_hwreg(tctx->shader->data.fs.meta.start,
+                                    PCO_REG_CLASS_SHARED));
       break;
+
+   case nir_intrinsic_load_depth_clamp_range_pco: {
+      assert(tctx->stage == MESA_SHADER_FRAGMENT);
+      assert(tctx->shader->data.fs.depth_clamp.count > 0);
+
+      unsigned chans = pco_ref_get_chans(dest);
+      assert(chans == 2);
+      assert(pco_ref_get_bits(dest) == 32);
+
+      pco_ref depth_clamp_range =
+         pco_ref_hwreg_vec(tctx->shader->data.fs.depth_clamp.start,
+                           PCO_REG_CLASS_SHARED,
+                           chans);
+
+      instr = pco_mov(&tctx->b, dest, depth_clamp_range, .rpt = chans);
+
+      break;
+   }
 
    case nir_intrinsic_ddx:
    case nir_intrinsic_ddx_fine:
@@ -4561,6 +4580,8 @@ static pco_block *trans_cf_nodes(trans_ctx *tctx,
 pco_shader *
 pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
 {
+   const int64_t start_time = os_time_get();
+
    pco_shader *shader = pco_shader_create(ctx, nir, mem_ctx);
 
    if (data)
@@ -4580,6 +4601,9 @@ pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
    nir_foreach_function_with_impl (func, impl, nir) {
       trans_func(&tctx, impl);
    }
+
+   shader->data.common.compile_times[PCO_PROF_TIME_TRANS_NIR] =
+      os_time_get() - start_time;
 
    if (pco_should_print_shader(shader))
       pco_print_shader(shader, stdout, "before passes");

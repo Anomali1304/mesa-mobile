@@ -56,6 +56,85 @@ bifrost_no_one_lane(void)
    return debug_get_option_bifrost_no_one_lane();
 }
 
+DEBUG_GET_ONCE_BOOL_OPTION(bifrost_no_wide_fuse, "PAN_NO_WIDE_FUSE", false)
+
+/* Control: do not fuse 16-bit products into 32-bit sums (v9) */
+bool
+bifrost_no_wide_fuse(void)
+{
+   return debug_get_option_bifrost_no_wide_fuse();
+}
+
+DEBUG_GET_ONCE_BOOL_OPTION(bifrost_no_pack_halves, "PAN_NO_PACK_HALVES", false)
+
+/* Control: 16-bit scalars never share a register (v9) */
+bool
+bifrost_no_pack_halves(void)
+{
+   return debug_get_option_bifrost_no_pack_halves();
+}
+
+DEBUG_GET_ONCE_BOOL_OPTION(bifrost_no_merge_halves, "PAN_NO_MERGE_HALVES", false)
+
+/* Control: a pair of 16-bit scalars is always made by an instruction (v9) */
+bool
+bifrost_no_merge_halves(void)
+{
+   return debug_get_option_bifrost_no_merge_halves();
+}
+
+DEBUG_GET_ONCE_BOOL_OPTION(bifrost_no_position_first, "PAN_NO_POSITION_FIRST", false)
+
+/* Control: a fused fetch may come before the first varying load (v9) */
+bool
+bifrost_no_position_first(void)
+{
+   return debug_get_option_bifrost_no_position_first();
+}
+
+DEBUG_GET_ONCE_BOOL_OPTION(bifrost_no_phi_precision, "PAN_NO_PHI_PRECISION", false)
+
+/* Control: phis keep their size (v9) */
+bool
+bifrost_no_phi_precision(void)
+{
+   return debug_get_option_bifrost_no_phi_precision();
+}
+
+DEBUG_GET_ONCE_BOOL_OPTION(bifrost_no_copy_hints, "PAN_NO_COPY_HINTS", false)
+DEBUG_GET_ONCE_BOOL_OPTION(bifrost_no_tight_ra, "PAN_NO_TIGHT_RA", false)
+
+/* Control: the register allocator does not look at copies (v9) */
+bool
+bifrost_no_copy_hints(void)
+{
+   return debug_get_option_bifrost_no_copy_hints();
+}
+
+bool
+bifrost_no_tight_ra(void)
+{
+   return debug_get_option_bifrost_no_tight_ra();
+}
+
+DEBUG_GET_ONCE_BOOL_OPTION(bifrost_no_var_remat, "PAN_NO_VAR_REMAT", false)
+
+/* Control: varyings are spilled and filled like everything else (v9) */
+bool
+bifrost_no_var_remat(void)
+{
+   return debug_get_option_bifrost_no_var_remat();
+}
+
+DEBUG_GET_ONCE_BOOL_OPTION(bifrost_no_share_constants, "PAN_NO_SHARE_CONSTANTS", false)
+
+/* Control: constants are loaded wherever they are needed (v9) */
+bool
+bifrost_no_share_constants(void)
+{
+   return debug_get_option_bifrost_no_share_constants();
+}
+
 void
 bifrost_init_debug_options() {
    bifrost_debug = debug_get_option_bifrost_debug();

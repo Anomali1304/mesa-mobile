@@ -1115,7 +1115,6 @@ bool r600_common_screen_init(struct r600_common_screen *rscreen,
 		.has_fmulz = true,
 		.has_fsub = true,
 		.has_isub = true,
-		.has_find_msb_rev = true,
 		.lower_iabs = true,
 		.lower_uadd_sat = true,
 		.lower_usub_sat = true,
@@ -1133,6 +1132,14 @@ bool r600_common_screen_init(struct r600_common_screen *rscreen,
 		.io_options = nir_io_mediump_is_32bit,
 		.vertex_id_zero_based = rscreen->info.gfx_level >= EVERGREEN,
 		.avoid_ternary_with_fabs = 1,
+		.lower_pack_snorm_2x16 = true,
+		.lower_pack_unorm_2x16 = true,
+		.lower_unpack_snorm_2x16 = true,
+		.lower_unpack_unorm_2x16 = true,
+		.lower_pack_snorm_4x8 = true,
+		.lower_pack_unorm_4x8 = true,
+		.lower_unpack_snorm_4x8 = true,
+		.lower_unpack_unorm_4x8 = true,
 	};
 
 	rscreen->nir_options = nir_options;
@@ -1144,12 +1151,14 @@ bool r600_common_screen_init(struct r600_common_screen *rscreen,
 		rscreen->nir_options.has_bfe = true;
 		rscreen->nir_options.has_bfm = true;
 		rscreen->nir_options.has_bitfield_select = true;
+		rscreen->nir_options.has_find_msb_rev = true;
 	}
 
 	if (rscreen->info.gfx_level < EVERGREEN) {
 		/* Pre-EG doesn't have these ALU ops */
 		rscreen->nir_options.lower_bit_count = true;
 		rscreen->nir_options.lower_bitfield_reverse = true;
+		rscreen->nir_options.lower_find_lsb = true;
 	}
 
 	if (fp64_emulation) {

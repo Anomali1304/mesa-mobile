@@ -118,8 +118,6 @@ struct ac_compiler_info {
    uint32_t wave64_vgpr_alloc_granularity;
    uint32_t wave64_vgpr_encode_granularity;
 
-   uint32_t lds_size_per_workgroup;
-
    uint32_t hs_offchip_workgroup_dw_size;
 
    /* Flags */
@@ -231,8 +229,7 @@ struct ac_compiler_info {
    /* GFX6-GFX12, except GFX9: SMEM loads on NULL PRT page don't work. */
    uint32_t has_smem_with_null_prt_bug : 1;
    uint32_t has_desc_resource_level : 1;
-
-   uint32_t reserved : 1;
+   uint32_t has_vrs_ds_export_bug : 1;
 };
 
 struct radeon_info {
@@ -323,6 +320,7 @@ struct radeon_info {
    bool has_set_sh_pairs;
    bool has_set_sh_pairs_packed;
    bool has_set_uconfig_pairs;
+   bool has_execute_indirect_v2;
    bool needs_llvm_wait_wa; /* True if the chip needs to workarounds based on s_waitcnt_deptr but
                              * the LLVM version doesn't work with multiparts shaders.
                              */
@@ -340,6 +338,8 @@ struct radeon_info {
    bool use_display_dcc_with_retile_blit;
    bool gfx12_supports_dcc_write_compress_disable;
 
+   bool has_vm_timeline_syncobj_out;
+
    /* Memory info. */
    uint32_t pte_fragment_size;
    uint32_t gart_page_size;
@@ -355,6 +355,7 @@ struct radeon_info {
    uint64_t high_va_offset;
    uint64_t high_va_max;
    uint64_t virtual_address_max;
+   uint64_t sparse_va_size;
    uint64_t virtual_address_alignment;
    bool has_l2_uncached;
    bool r600_has_virtual_memory;
@@ -387,6 +388,10 @@ struct radeon_info {
    uint32_t vcn_fw_revision;
    struct ac_video_caps video_caps;
 
+   /* SDMA info. */
+   uint32_t sdma_fw_version;
+   uint32_t sdma_fw_feature;
+
    enum vcn_version vcn_ip_version;
    enum sdma_version sdma_ip_version;
    enum rt_version rt_ip_version;
@@ -418,14 +423,16 @@ struct radeon_info {
    bool has_tmz_support;
    bool has_trap_handler_support;
    bool kernel_has_modifiers;
+   bool has_sparse_render_vmfault_bug;
    uint32_t userq_ip_mask; /* AMD_IP_* bits */
-   uint8_t address_prt_wa_control_bit;
+   uint32_t address_prt_wa_control_bit;
 
    struct ac_compiler_info compiler_info;
 
    /* Shader cores. */
    uint16_t cu_mask[AMD_MAX_SE][AMD_MAX_SA_PER_SE];
    uint32_t r600_max_quad_pipes; /* wave size / 16 */
+   uint32_t max_good_cu_per_se;
    uint32_t max_good_cu_per_sa;
    uint32_t min_good_cu_per_sa; /* min != max if SAs have different # of CUs */
    uint32_t max_se;             /* number of shader engines incl. disabled ones */
@@ -441,6 +448,7 @@ struct radeon_info {
    uint32_t attribute_ring_size_per_se;   /* GFX11+ */
    uint32_t pos_ring_size_per_se;         /* GFX12+ */
    uint32_t prim_ring_size_per_se;        /* GFX12+ */
+   uint32_t pos_prim_ring_unit_size;      /* GFX12+ */
    uint32_t pos_ring_offset;              /* GFX12+ */
    uint32_t prim_ring_offset;             /* GFX12+ */
    uint32_t total_attribute_pos_prim_ring_size; /* GFX11+ */
@@ -529,17 +537,16 @@ void ac_get_raster_config(const struct radeon_info *info, uint32_t *raster_confi
 void ac_get_harvested_configs(const struct radeon_info *info, unsigned raster_config,
                               unsigned *cik_raster_config_1_p, unsigned *raster_config_se);
 unsigned ac_get_compute_resource_limits(const struct radeon_info *info,
-                                        unsigned waves_per_threadgroup, unsigned max_waves_per_sh,
-                                        unsigned threadgroups_per_cu);
+                                        unsigned waves_per_workgroup, unsigned max_waves_per_sh);
 
 /* Task rings BO layout information.
  * This BO is shared between GFX and ACE queues so that the ACE and GFX
  * firmware can cooperate on task->mesh dispatches and is also used to
  * store the task payload which is passed to mesh shaders.
  *
- * The driver only needs to create this BO once,
- * and it will always be able to accommodate the maximum needed
- * task payload size.
+ * The default layout returned by ac_get_task_info() accommodates the
+ * maximum task payload size. Drivers can use ac_get_task_info_layout()
+ * when the task ring configuration is selected dynamically.
  *
  * The following memory layout is used:
  * 1. Control buffer: 9 DWORDs, 256 byte aligned
@@ -548,7 +555,7 @@ unsigned ac_get_compute_resource_limits(const struct radeon_info *info,
  * 2. Draw ring: 4 DWORDs per entry, 256 byte aligned
  *    Task shaders store the mesh dispatch size here.
  * (padding)
- * 3. Payload ring: 16K bytes per entry, 256 byte aligned.
+ * 3. Payload ring: payload_entry_size bytes per entry, 256 byte aligned.
  *    This is where task payload is stored by task shaders and
  *    read by mesh shaders.
  *
@@ -569,12 +576,17 @@ struct ac_task_info {
 /* Size of the task control buffer. 9 DWORDs. */
 #define AC_TASK_CTRLBUF_BYTES 36
 
+/* num_entries must be a power of two. */
+void ac_get_task_info_layout(uint16_t num_entries, uint32_t payload_entry_size,
+                             struct ac_task_info *task_info);
 void ac_get_task_info(const struct radeon_info *info,
                       struct ac_task_info *task_info);
 
 uint32_t ac_memory_ops_per_clock(uint32_t vram_type);
 
 uint32_t ac_gfx103_get_cu_mask_ps(const struct radeon_info *info);
+
+bool ac_se_is_disabled(const struct radeon_info *info, unsigned se);
 
 /* Number of entries in the mesh shader scratch ring.
  * This depends on VGT_GS_MAX_WAVE_ID which is set by the kernel

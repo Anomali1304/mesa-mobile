@@ -1,32 +1,11 @@
-/* $XFree86: xc/lib/GL/dri/xf86dri.h,v 1.7 2000/12/07 20:26:02 dawes Exp $ */
-/**************************************************************************
-
-Copyright 1998-1999 Precision Insight, Inc., Cedar Park, Texas.
-Copyright 2000 VA Linux Systems, Inc.
-Copyright (c) 2002, 2008, 2009 Apple Computer, Inc.
-All Rights Reserved.
-
-Permission is hereby granted, free of charge, to any person obtaining a
-copy of this software and associated documentation files (the
-"Software"), to deal in the Software without restriction, including
-without limitation the rights to use, copy, modify, merge, publish,
-distribute, sub license, and/or sell copies of the Software, and to
-permit persons to whom the Software is furnished to do so, subject to
-the following conditions:
-
-The above copyright notice and this permission notice (including the
-next paragraph) shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
-OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.
-IN NO EVENT SHALL PRECISION INSIGHT AND/OR ITS SUPPLIERS BE LIABLE FOR
-ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
-TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
-SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-**************************************************************************/
+/*
+ * Copyright 1998-1999 Precision Insight, Inc., Cedar Park, Texas.
+ * Copyright 2000 VA Linux Systems, Inc.
+ * Copyright (c) 2002, 2008, 2009 Apple Computer, Inc.
+ * All Rights Reserved.
+ *
+ * SPDX-License-Identifier: MIT
+ */
 
 /*
  * Authors:
@@ -51,6 +30,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #define X_AppleDRISwapBuffers                   6
 #define X_AppleDRICreatePixmap                  7
 #define X_AppleDRIDestroyPixmap                 8
+#define X_AppleDRISelectSurfaceShape            9
 
 /* Requests up to and including 18 were used in a previous version */
 
@@ -69,6 +49,12 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 /* Kinds of SurfaceNotify events: */
 #define AppleDRISurfaceNotifyChanged	0
 #define AppleDRISurfaceNotifyDestroyed	1
+#define AppleDRISurfaceNotifyShape	2
+
+/* Limits of the region in a run of shape events */
+#define AppleDRISurfaceShapeMaxBoxes	1024
+#define AppleDRISurfaceShapeMaxSize	32767
+#define AppleDRISurfaceShapeUnknown	0xffff
 
 #ifndef _APPLEDRI_SERVER_
 
@@ -118,6 +104,31 @@ Bool XAppleDRICreatePixmap(Display * dpy, int screen, Drawable drawable,
                            size_t * size, char *bufname, size_t bufnamesize);
 
 Bool XAppleDRIDestroyPixmap(Display * dpy, Pixmap pixmap);
+
+/* Turn shape events on or off for the surfaces of this client.  The server sends the region of every surface of the
+ * client each time the request turns them on, also when they are on already.  The client uses that to ask again for
+ * lost regions.
+ */
+Bool XAppleDRISelectSurfaceShape(Display * dpy, Bool enable);
+
+/* nboxes is -1 for an unknown region.  boxes holds nboxes groups of x1, y1, x2, y2 relative to the surface origin,
+ * y down, with x2 and y2 exclusive.  The handler runs with the display lock held.  It returns False for a region that
+ * it did not keep.
+ */
+void *XAppleDRISetSurfaceShapeHandler(Bool (*fun) (Display * dpy, unsigned int uid,
+                                                   unsigned int width, unsigned int height,
+                                                   int nboxes, const short *boxes));
+
+/* Ask the server again for the regions of all surfaces after a region was lost.  It sends the request of
+ * XAppleDRISelectSurfaceShape with enable true, at most once each second.  Call it without the display lock.  It
+ * costs one atomic load when no region is lost.
+ */
+void XAppleDRIResendSurfaceShape(Display * dpy);
+
+/* Note that a region was lost, so that the next XAppleDRIResendSurfaceShape asks again.  Any thread can call it, with
+ * or without the display lock.
+ */
+void XAppleDRIRequestSurfaceShapeResend(void);
 
 _XFUNCPROTOEND
 #endif /* _APPLEDRI_SERVER_ */

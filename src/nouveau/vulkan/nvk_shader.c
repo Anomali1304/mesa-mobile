@@ -494,13 +494,18 @@ nvk_lower_nir(struct nvk_device *dev, nir_shader *nir,
 }
 
 static void
-nvk_lower_nir_late(nir_shader *nir, VkShaderCreateFlagsEXT shader_flags)
+nvk_lower_nir_late(struct nvk_device *dev, nir_shader *nir,
+                   const struct nak_mesh_key *mesh_key)
 {
+   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+
+   NIR_PASS(_, nir, nvk_nir_lower_sysvals, pdev, mesh_key);
+
    if (mesa_shader_stage_uses_workgroup(nir->info.stage)) {
       if (nir->info.stage == MESA_SHADER_TASK)
          NIR_PASS(_, nir, nvk_nir_lower_task_shader);
       else if (nir->info.stage == MESA_SHADER_MESH)
-         NIR_PASS(_, nir, nvk_nir_lower_mesh_shader, shader_flags);
+         NIR_PASS(_, nir, nvk_nir_lower_mesh_shader, mesh_key);
 
       if (nir->info.zero_initialize_shared_memory && nir->info.shared_size > 0) {
          uint32_t alignment;
@@ -561,18 +566,16 @@ nvk_shader_dump(struct nvk_shader *shader)
 
 static VkResult
 nvk_compile_nir(struct nvk_device *dev, nir_shader *nir,
-                VkShaderCreateFlagsEXT shader_flags,
+                VkShaderCreateFlagsMESA internal_flags,
                 const struct vk_pipeline_robustness_state *rs,
                 const struct nak_fs_key *fs_key,
+                const struct nak_mesh_key *mesh_key,
                 struct nvk_shader *shader)
 {
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
 
    const bool dump_asm =
-      shader_flags & VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
-
-   const bool has_task_shader =
-      (shader_flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT) == 0;
+      internal_flags & VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
 
    nir_variable_mode robust2_modes = 0;
    if (rs->uniform_buffers == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT)
@@ -581,7 +584,7 @@ nvk_compile_nir(struct nvk_device *dev, nir_shader *nir,
       robust2_modes |= nir_var_mem_ssbo;
 
    shader->nak = nak_compile_shader(nir, dump_asm, pdev->nak,
-                                    robust2_modes, fs_key, has_task_shader);
+                                    robust2_modes, fs_key, mesh_key);
    if (!shader->nak)
       return vk_errorf(pdev, VK_ERROR_UNKNOWN, "Internal compiler error in NAK");
 
@@ -728,6 +731,7 @@ nvk_shader_upload(struct nvk_device *dev, struct nvk_shader *shader)
                                      total_size, alignment,
                                      &shader->upload_addr);
    if (result == VK_SUCCESS) {
+      p_atomic_inc(&dev->shader_heap_update_count);
       shader->upload_size = total_size;
 
       shader->hdr_addr = shader->upload_addr + hdr_offset;
@@ -1151,7 +1155,16 @@ nvk_compile_shader(struct nvk_device *dev,
                   cbuf_map);
    }
 
-   nvk_lower_nir_late(nir, info->flags);
+   struct nak_mesh_key mesh_key_tmp, *mesh_key = NULL;
+   if (nir->info.stage == MESA_SHADER_MESH) {
+      mesh_key_tmp = (struct nak_mesh_key) {
+         .has_task_shader =
+            !(info->flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT),
+      };
+      mesh_key = &mesh_key_tmp;
+   }
+
+   nvk_lower_nir_late(dev, nir, mesh_key);
    shader->cbuf_map = *cbuf_map;
 
    struct nak_fs_key fs_key_tmp, *fs_key = NULL;
@@ -1160,8 +1173,8 @@ nvk_compile_shader(struct nvk_device *dev,
       fs_key = &fs_key_tmp;
    }
 
-   result = nvk_compile_nir(dev, nir, info->flags, info->robustness,
-                            fs_key, shader);
+   result = nvk_compile_nir(dev, nir, info->internal_flags, info->robustness,
+                            fs_key, mesh_key, shader);
    ralloc_free(nir);
    if (result != VK_SUCCESS) {
       nvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
@@ -1518,97 +1531,7 @@ nvk_shader_get_executable_statistics(
    struct nvk_shader *shader = container_of(vk_shader, struct nvk_shader, vk);
    VK_OUTARRAY_MAKE_TYPED(VkPipelineExecutableStatisticKHR, out,
                           statistics, statistic_count);
-
-   assert(executable_index == 0);
-
-   vk_outarray_append_typed(VkPipelineExecutableStatisticKHR, &out, stat) {
-      WRITE_STR(stat->name, "Instruction count");
-      WRITE_STR(stat->description, "Number of instructions used by this shader");
-      stat->format = VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR;
-      stat->value.u64 = shader->info.num_instrs;
-   }
-
-   vk_outarray_append_typed(VkPipelineExecutableStatisticKHR, &out, stat) {
-      WRITE_STR(stat->name, "Static cycle count");
-      WRITE_STR(stat->description,
-                "Total cycles used by fixed-latency instructions in this shader");
-      stat->format = VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR;
-      stat->value.u64 = shader->info.num_static_cycles;
-   }
-
-   vk_outarray_append_typed(VkPipelineExecutableStatisticKHR, &out, stat) {
-      WRITE_STR(stat->name, "Max warps/SM");
-      WRITE_STR(stat->description,
-                "Maximum number of warps per SM based on static information");
-      stat->format = VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR;
-      stat->value.u64 = shader->info.max_warps_per_sm;
-   }
-
-   vk_outarray_append_typed(VkPipelineExecutableStatisticKHR, &out, stat) {
-      WRITE_STR(stat->name, "Spills to memory");
-      WRITE_STR(stat->description, "Number of spills from GPRs to memory");
-      stat->format = VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR;
-      stat->value.u64 = shader->info.num_spills_to_mem;
-   }
-
-   vk_outarray_append_typed(VkPipelineExecutableStatisticKHR, &out, stat) {
-      WRITE_STR(stat->name, "Fills from memory");
-      WRITE_STR(stat->description, "Number of fills from memory to GPRs");
-      stat->format = VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR;
-      stat->value.u64 = shader->info.num_fills_from_mem;
-   }
-
-   vk_outarray_append_typed(VkPipelineExecutableStatisticKHR, &out, stat) {
-      WRITE_STR(stat->name, "Spills to reg");
-      WRITE_STR(stat->description,
-                "Number of spills between different register files");
-      stat->format = VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR;
-      stat->value.u64 = shader->info.num_spills_to_reg;
-   }
-
-   vk_outarray_append_typed(VkPipelineExecutableStatisticKHR, &out, stat) {
-      WRITE_STR(stat->name, "Fills from reg");
-      WRITE_STR(stat->description,
-                "Number of fills between different register files");
-      stat->format = VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR;
-      stat->value.u64 = shader->info.num_fills_from_reg;
-   }
-
-   vk_outarray_append_typed(VkPipelineExecutableStatisticKHR, &out, stat) {
-      WRITE_STR(stat->name, "Code size");
-      WRITE_STR(stat->description,
-                "Size of the compiled shader binary, in bytes");
-      stat->format = VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR;
-      stat->value.u64 = shader->code_size;
-   }
-
-   vk_outarray_append_typed(VkPipelineExecutableStatisticKHR, &out, stat) {
-      WRITE_STR(stat->name, "Number of GPRs");
-      WRITE_STR(stat->description, "Number of GPRs used by this pipeline");
-      stat->format = VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR;
-      stat->value.u64 = shader->info.num_gprs;
-   }
-
-   vk_outarray_append_typed(VkPipelineExecutableStatisticKHR, &out, stat) {
-      WRITE_STR(stat->name, "SLM size");
-      WRITE_STR(stat->description,
-                "Size of shader local (scratch) memory, in bytes");
-      stat->format = VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR;
-      stat->value.u64 = shader->info.slm_size;
-   }
-
-   uint16_t smem_size = 0;
-   if (shader->info.stage == MESA_SHADER_COMPUTE)
-      smem_size = shader->info.cs.smem_size;
-
-   vk_outarray_append_typed(VkPipelineExecutableStatisticKHR, &out, stat) {
-      WRITE_STR(stat->name, "Shared size");
-      WRITE_STR(stat->description,
-                "Size of shader shared memory, in bytes");
-      stat->format = VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR;
-      stat->value.u64 = smem_size;
-   }
-
+   vk_add_nak_stats(out, &shader->info.stats);
    return vk_outarray_status(&out);
 }
 

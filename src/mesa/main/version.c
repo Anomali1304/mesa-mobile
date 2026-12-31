@@ -27,6 +27,7 @@
 #include "context.h"
 #include "draw_validate.h"
 
+#include "util/build_id.h"
 #include "util/os_misc.h"
 #include "util/simple_mtx.h"
 
@@ -124,22 +125,39 @@ exit:
 
 /**
  * Builds the Mesa version string.
+ *
+ * It ends with the start of the library's build ID.  Only the build that made
+ * them accepts the programs of glGetProgramBinary() (disk_cache_compute_key()),
+ * and all that an application can look at to know the driver is this string.
+ * With the git revision alone two builds of it look the same, and not every
+ * application survives that its stored programs are refused.
  */
 static void
 create_version_string(struct gl_context *ctx, const char *prefix)
 {
    static const int max = 100;
+   char build[20] = "";
+
+#if HAVE_BUILD_ID
+   const struct build_id_note *note =
+      build_id_find_nhdr_for_addr(create_version_string);
+   if (note && build_id_length(note) >= 4) {
+      const uint8_t *id = build_id_data(note);
+      snprintf(build, sizeof(build), " build %02x%02x%02x%02x",
+               id[0], id[1], id[2], id[3]);
+   }
+#endif
 
    ctx->VersionString = malloc(max);
    if (ctx->VersionString) {
       snprintf(ctx->VersionString, max,
-		     "%s%u.%u%s Mesa " PACKAGE_VERSION MESA_GIT_SHA1,
+		     "%s%u.%u%s Mesa " PACKAGE_VERSION MESA_GIT_SHA1 "%s",
 		     prefix,
 		     ctx->Version / 10, ctx->Version % 10,
 		     _mesa_is_desktop_gl_core(ctx) ? " (Core Profile)" :
                      (_mesa_is_desktop_gl_compat(ctx) && ctx->Version >= 32) ?
-                        " (Compatibility Profile)" : ""
-		     );
+                        " (Compatibility Profile)" : "",
+		     build);
    }
 }
 

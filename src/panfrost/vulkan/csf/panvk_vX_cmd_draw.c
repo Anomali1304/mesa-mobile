@@ -718,32 +718,11 @@ static VkResult
 prepare_descs(struct panvk_cmd_buffer *cmdbuf,
               const struct panvk_draw_info *draw)
 {
-   const struct panvk_shader *vs = cmdbuf->state.gfx.vs.shader;
-   const struct panvk_shader *tcs = cmdbuf->state.gfx.tcs.shader;
-   const struct panvk_shader *tes = cmdbuf->state.gfx.tes.shader;
-   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
-   const struct panvk_shader *fs = get_fs(cmdbuf);
    struct panvk_descriptor_state *desc_state =
       &cmdbuf->state.gfx.desc_state;
    VkResult result;
 
-   if (gfx_state_dirty(cmdbuf, DESC_STATE) ||
-       gfx_state_dirty(cmdbuf, VS) ||
-       gfx_state_dirty(cmdbuf, TCS) ||
-       gfx_state_dirty(cmdbuf, TES) ||
-       gfx_state_dirty(cmdbuf, GS) ||
-       fs_user_dirty(cmdbuf)) {
-      uint32_t used_set_mask = vs->desc_info.used_set_mask;
-      used_set_mask |= gs ? gs->desc_info.used_set_mask : 0;
-      used_set_mask |= tcs ? tcs->desc_info.used_set_mask : 0;
-      used_set_mask |= tes ? tes->desc_info.used_set_mask : 0;
-      used_set_mask |= fs ? fs->desc_info.used_set_mask : 0;
-
-      result = panvk_per_arch(cmd_prepare_push_descs)(cmdbuf, desc_state,
-                                                      used_set_mask);
-      if (result != VK_SUCCESS)
-         return result;
-   }
+   desc_state->push_set.consumed = true;
 
    result = prepare_vs_desc(cmdbuf, draw);
    if (result != VK_SUCCESS)
@@ -4804,22 +4783,13 @@ wait_finish_tiling(struct panvk_cmd_buffer *cmdbuf)
                            vt_sync_addr);
 }
 
-static uint32_t
-calc_tiler_oom_handler_idx(struct panvk_cmd_buffer *cmdbuf)
-{
-   const struct pan_fb_layout *fb = &cmdbuf->state.gfx.render.fb.layout;
-   const bool has_zs_crc_ext = render_needs_zs_crc_ext(cmdbuf);
-
-   return get_tiler_oom_handler_idx(has_zs_crc_ext, fb->rt_count);
-}
-
 static void
-setup_tiler_oom_ctx(struct panvk_cmd_buffer *cmdbuf)
+setup_tiler_oom_ctx(struct panvk_cmd_buffer *cmdbuf, uint32_t fbd_tag)
 {
    struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
    struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_FRAGMENT);
-
-   uint32_t layer_count = render->layer_count;
+   /* Multiview FBD arrays contain only the enabled views. */
+   uint32_t layer_count = calc_enabled_layer_count(cmdbuf);
    uint32_t td_count = DIV_ROUND_UP(layer_count, MAX_LAYERS_PER_TILER_DESC);
 
    struct cs_index counter = cs_scratch_reg32(b, 1);
@@ -4828,21 +4798,8 @@ setup_tiler_oom_ctx(struct panvk_cmd_buffer *cmdbuf)
               TILER_OOM_CTX_FIELD_OFFSET(counter));
 
    struct cs_index fbd_ptr_reg = cs_scratch_reg64(b, 6);
-#if PAN_ARCH >= 14
-   cs_add_imm64(b, fbd_ptr_reg, cs_sr_reg64(b, FRAGMENT, FBD_POINTER), 0);
-#else
-   const struct pan_fb_layout *fb = &render->fb.layout;
-   const bool has_zs_crc_ext = render_needs_zs_crc_ext(cmdbuf);
-
-   struct mali_framebuffer_pointer_packed fb_tag;
-   pan_pack(&fb_tag, FRAMEBUFFER_POINTER, cfg) {
-      cfg.zs_crc_extension_present = has_zs_crc_ext;
-      cfg.render_target_count = fb->rt_count;
-   }
-
    cs_add_imm64(b, fbd_ptr_reg, cs_sr_reg64(b, FRAGMENT, FBD_POINTER),
-                -(int32_t)fb_tag.opaque[0]);
-#endif
+                -(int32_t)fbd_tag);
 
    /* The OOM handler may use both spill and final stores. Preserve every
     * possible CRC state address so the first IR invocation can invalidate them
@@ -5042,7 +4999,10 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
     * not needed (AKA RUN_FRAGMENT used for clears), because then the FBD
     * descriptors are constant (no need to patch them at runtime). */
    bool free_render_descs = simul_use && needs_tiling;
-   uint32_t fbd_sz = calc_fbd_size(cmdbuf);
+   const bool has_zs_ext = render_needs_zs_crc_ext(cmdbuf);
+   const uint32_t rt_count = cmdbuf->state.gfx.render.fb.layout.rt_count;
+   const uint32_t fbd_sz = get_fbd_size(has_zs_ext, rt_count);
+   const uint32_t fbd_tag = get_fbd_tag(has_zs_ext, rt_count);
    uint32_t td_count = 0;
    if (needs_tiling) {
       td_count = DIV_ROUND_UP(cmdbuf->state.gfx.render.layer_count,
@@ -5050,14 +5010,14 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
    }
 
    /* Update the Tiler OOM context */
-   setup_tiler_oom_ctx(cmdbuf);
+   setup_tiler_oom_ctx(cmdbuf, fbd_tag);
 
    /* Enable the oom handler before waiting for the vertex/tiler work.
     * At this point, the tiler oom context has been set up with the correct
     * state for this renderpass, so it's safe to enable. */
    struct cs_index addr_reg = cs_scratch_reg64(b, 0);
    struct cs_index length_reg = cs_scratch_reg32(b, 2);
-   uint32_t handler_idx = calc_tiler_oom_handler_idx(cmdbuf);
+   uint32_t handler_idx = get_tiler_oom_handler_idx(has_zs_ext, rt_count);
    uint64_t handler_addr = dev->tiler_oom.handlers_bo->addr.dev +
                            handler_idx * dev->tiler_oom.handler_stride;
    cs_move64_to(b, addr_reg, handler_addr);
@@ -5449,10 +5409,6 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
    const struct panvk_shader_variant *hw_vs = get_hw_vs(cmdbuf);
    const struct panvk_shader_variant *fs =
       panvk_shader_only_variant(get_fs(cmdbuf));
-   const struct panvk_shader_desc_info *vs_desc_info =
-      &cmdbuf->state.gfx.vs.shader->desc_info;
-   const struct panvk_shader_desc_info *fs_desc_info =
-      fs ? &cmdbuf->state.gfx.fs.shader->desc_info : 0;
    const bool depth_write_enable =
       cmdbuf->vk.dynamic_graphics_state.ds.depth.write_enable;
    const bool fixed_func_depth_write =
@@ -5471,17 +5427,8 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
          return;
    }
 
-   if (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, VS) ||
-       gfx_state_dirty(cmdbuf, FS)) {
-      uint32_t used_set_mask =
-         vs_desc_info->used_set_mask | (fs ? fs_desc_info->used_set_mask : 0);
-      struct panvk_descriptor_state *desc_state = &cmdbuf->state.gfx.desc_state;
-
-      result = panvk_per_arch(cmd_prepare_push_descs)(cmdbuf, desc_state,
-                                                      used_set_mask);
-      if (result != VK_SUCCESS)
-         return;
-   }
+   struct panvk_descriptor_state *desc_state = &cmdbuf->state.gfx.desc_state;
+   desc_state->push_set.consumed = true;
 
    result = prepare_fs_desc(cmdbuf);
    if (result != VK_SUCCESS)

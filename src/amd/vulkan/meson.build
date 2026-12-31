@@ -83,14 +83,13 @@ libradv_files = files(
   'meta/radv_meta_copy_indirect_cs.c',
   'meta/radv_meta_copy_indirect_fs.c',
   'meta/radv_meta_copy_vrs_htile.c',
+  'meta/radv_meta_cs_blit.c',
   'meta/radv_meta_dcc_retile.c',
   'meta/radv_meta_decompress.c',
   'meta/radv_meta_etc_decode.c',
   'meta/radv_meta_fast_clear.c',
-  'meta/radv_meta_fmask_copy.c',
   'meta/radv_meta_fmask_expand.c',
   'meta/radv_meta_resolve.c',
-  'meta/radv_meta_resolve_cs.c',
   'meta/radv_meta_resolve_fs.c',
   'nir/radv_meta_nir.c',
   'nir/radv_meta_nir.h',
@@ -284,6 +283,11 @@ endif
 radv_u_trace = get_option('radv-u_trace')
 if radv_u_trace
   radv_flags += '-DRADV_U_TRACE=1'
+endif
+
+if with_platform_windows
+  # MinGW appears to link a dynamic version implicitly which is not desired for cross builds
+  radv_deps += cc.find_library('winpthread', static: true, required: false)
 endif
 
 libvulkan_radeon = shared_library(

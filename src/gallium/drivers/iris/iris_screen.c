@@ -483,7 +483,7 @@ iris_init_screen_caps(struct iris_screen *screen)
     * The easy way to go about this is to take the highest address and simply
     * shift it right by one, so the highest valid address bit gets unset.
     */
-   caps->max_vma = intel_48b_address(UINT64_MAX) >> 1;
+   caps->max_vma = intel_uncanonical_address(screen->devinfo, UINT64_MAX) >> 1;
 
    /* We could implement two-sided color via SBE attribute swizzling but
     * opt to use common NIR lowering instead of maintaining the complexity
@@ -732,7 +732,7 @@ iris_screen_create(int fd, const struct pipe_screen_config *config)
    if (!screen->workaround_bo)
       return NULL;
 
-   screen->breakpoint_bo = iris_bo_alloc(screen->bufmgr, "breakpoint", 4, 4,
+   screen->breakpoint_bo = iris_bo_alloc(screen->bufmgr, "breakpoint", 8, 8,
                                          IRIS_MEMZONE_OTHER, BO_ALLOC_ZEROED);
    if (!screen->breakpoint_bo)
       return NULL;

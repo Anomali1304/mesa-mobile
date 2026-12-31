@@ -199,10 +199,19 @@ typedef enum ir3_register_flags {
     * (ss) to synchronize like any scalar ALU result.
     */
    IR3_REG_UNIFORM = BIT(24),
+
+   /* Some instructions have can either take the high or low 16b in a 32b reg.
+    * Encoded the same as the (neg) bit.
+    */
+   IR3_REG_HI = BIT(25),
+
+   /* Some instructions can take either unsigned or signed value for a src.
+    */
+   IR3_REG_SIGNED = BIT(26),
 } ir3_register_flags;
 
 #define IR3_REG_SRC_MODS (IR3_REG_FNEG | IR3_REG_FABS | IR3_REG_SNEG | \
-                          IR3_REG_SABS | IR3_REG_BNOT)
+                          IR3_REG_SABS | IR3_REG_BNOT | IR3_REG_HI)
 
 struct ir3_register {
    BITMASK_ENUM(ir3_register_flags) flags;
@@ -462,14 +471,6 @@ struct ir3_instruction {
          } condition;
       } cat2;
       struct {
-         enum {
-            IR3_SRC_UNSIGNED = 0,
-            IR3_SRC_MIXED = 1,
-         } signedness;
-         enum {
-            IR3_SRC_PACKED_LOW = 0,
-            IR3_SRC_PACKED_HIGH = 1,
-         } packed;
          bool swapped;
       } cat3;
       struct {
@@ -1078,6 +1079,7 @@ void ir3_collect_info(struct ir3_shader_variant *v);
 void *ir3_alloc(struct ir3 *shader, int sz);
 
 unsigned ir3_get_reg_dependent_max_waves(const struct ir3_compiler *compiler,
+                                         mesa_shader_stage stage,
                                          unsigned reg_count,
                                          bool double_threadsize);
 
@@ -2138,15 +2140,26 @@ bool is_scalar_alu(struct ir3_instruction *instr,
 static inline bool
 is_ss_producer(struct ir3_instruction *instr)
 {
-   foreach_dst (dst, instr) {
-      if (dst->flags & (IR3_REG_SHARED | IR3_REG_UNIFORM))
-         return true;
+   /* Non-ALU instructions (e.g., ldc.u) may write to shared registers without
+    * needing (ss).
+    */
+   if (is_alu(instr)) {
+      foreach_dst (dst, instr) {
+         if (dst->flags & (IR3_REG_SHARED | IR3_REG_UNIFORM))
+            return true;
+      }
    }
 
    if (instr->block->in_early_preamble && writes_addr1(instr))
       return true;
 
-   return is_sfu(instr) || is_local_mem_load(instr) || instr->opc == OPC_SHFL;
+   if ((instr->opc == OPC_RESINFO || instr->opc == OPC_RESBASE) &&
+       !has_dummy_dst(instr)) {
+      return true;
+   }
+
+   return is_sfu(instr) || is_local_mem_load(instr) ||
+          is_local_atomic(instr->opc) || instr->opc == OPC_SHFL;
 }
 
 static inline bool
@@ -2196,7 +2209,7 @@ is_sy_producer(struct ir3_instruction *instr)
 {
    return is_tex_or_prefetch(instr) ||
       (is_load(instr) && !is_local_mem_load(instr)) ||
-      is_atomic(instr->opc);
+      (is_atomic(instr->opc) && !is_local_atomic(instr->opc));
 }
 
 static inline bool
@@ -3039,6 +3052,7 @@ INSTR3(MAD_U24)
 INSTR3(MAD_S24)
 INSTR3(MAD_F16)
 INSTR3(MAD_F32)
+INSTR3(MAD32_BF16)
 INSTR3(DP2ACC)
 INSTR3(DP4ACC)
 /* NOTE: SEL_B32 checks for zero vs nonzero */
@@ -3179,6 +3193,19 @@ INSTR2(SHFL)
 #elif GPU >= 500
 INSTR5(LDG_A);
 INSTR6NODST(STG_A);
+#endif
+#if defined(GPU) && (GPU >= 300) && (GPU < 400)
+INSTR2(ATOMIC_G_ADD)
+INSTR2(ATOMIC_G_SUB)
+INSTR2(ATOMIC_G_XCHG)
+INSTR2(ATOMIC_G_INC)
+INSTR2(ATOMIC_G_DEC)
+INSTR2(ATOMIC_G_CMPXCHG)
+INSTR2(ATOMIC_G_MIN)
+INSTR2(ATOMIC_G_MAX)
+INSTR2(ATOMIC_G_AND)
+INSTR2(ATOMIC_G_OR)
+INSTR2(ATOMIC_G_XOR)
 #endif
 #ifndef GPU
 #elif GPU >= 600

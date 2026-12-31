@@ -70,7 +70,7 @@ struct SchedILPContext {
    } regs;
    uint32_t cycle = 0;
    /* Valid ready cycles may remain marked after they expire. */
-   BITSET_DECLARE(reg_has_latency, 512) = { 0 };
+   bitset<512> reg_has_latency;
    mask_t non_reorder_mask = 0; /* bitmask of instruction nodes which should not be reordered. */
    mask_t active_mask = 0;      /* bitmask of valid instruction nodes. */
    uint8_t ordering_dependency = UINT8_MAX;  /* Index of latest fully ordered ILP instruction. */
@@ -91,7 +91,7 @@ struct SchedILPContext {
 int
 get_register_latency(const SchedILPContext& ctx, unsigned reg)
 {
-   if (!BITSET_TEST(ctx.reg_has_latency, reg) || ctx.regs.ready_cycle[reg] <= ctx.cycle)
+   if (!ctx.reg_has_latency[reg] || ctx.regs.ready_cycle[reg] <= ctx.cycle)
       return 0;
    return ctx.regs.ready_cycle[reg] - ctx.cycle;
 }
@@ -206,6 +206,8 @@ get_vopd_info(const SchedILPContext& ctx, const Instruction* instr)
       info.is_commutative = false;
       break;
    case aco_opcode::v_and_b32:
+      if (ctx.program->gfx_level >= GFX13)
+         return VOPDInfo(); /* TODO: use v_dual_bitop2_b32 */
       info.op = aco_opcode::v_dual_and_b32;
       info.can_be_opx = false;
       break;
@@ -280,6 +282,8 @@ get_vopd_info(const SchedILPContext& ctx, const Instruction* instr)
       break;
    }
    case aco_opcode::v_bfe_u32:
+      if (ctx.program->gfx_level >= GFX13)
+         return VOPDInfo();
       if (!instr->operands[0].isOfType(RegType::vgpr) || !instr->operands[1].constantEquals(0) ||
           !instr->operands[2].isConstant())
          return VOPDInfo();
@@ -292,6 +296,8 @@ get_vopd_info(const SchedILPContext& ctx, const Instruction* instr)
       info.can_be_opx = false;
       break;
    case aco_opcode::v_cvt_u32_u16:
+      if (ctx.program->gfx_level >= GFX13)
+         return VOPDInfo();
       if (!instr->operands[0].isOfType(RegType::vgpr) || instr->valu().opsel)
          return VOPDInfo();
 
@@ -721,7 +727,7 @@ remove_entry(SchedILPContext& ctx, const Instruction* const instr, const uint32_
                 * considered. */
                int remaining = get_register_latency(ctx, reg);
                ctx.regs.ready_cycle[reg] = ctx.cycle + MAX2(remaining, latency);
-               BITSET_SET(ctx.reg_has_latency, reg);
+               ctx.reg_has_latency[reg] = true;
             }
          }
       }
@@ -1080,7 +1086,7 @@ schedule_ilp(Program* program)
       for (unsigned i = 0; i < def.size(); i++) {
          unsigned reg = def.physReg().reg() + i;
          ctx.regs.ready_cycle[reg] = 320;
-         BITSET_SET(ctx.reg_has_latency, reg);
+         ctx.reg_has_latency[reg] = true;
       }
    }
 
@@ -1093,7 +1099,7 @@ schedule_ilp(Program* program)
       do_schedule(ctx, insert_it, it, block.instructions.begin(), block.instructions.end());
       block.instructions.resize(insert_it - block.instructions.begin());
       if (block.linear_succs.empty() || block.instructions.back()->opcode == aco_opcode::s_branch)
-         BITSET_ZERO(ctx.reg_has_latency);
+         ctx.reg_has_latency.reset();
    }
 }
 

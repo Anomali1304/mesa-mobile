@@ -85,8 +85,8 @@ option(
   value : ['auto'],
   choices : [
     'all', 'auto',
-    'asahi', 'crocus', 'd3d12', 'ethosu', 'etnaviv', 'freedreno', 'i915', 'iris',
-    'lima', 'llvmpipe', 'nouveau', 'panfrost', 'r300', 'r600', 'radeonsi',
+    'asahi', 'crocus', 'd3d12', 'earthqaic_experimental', 'ethosu', 'etnaviv', 'freedreno',
+    'i915', 'iris', 'lima', 'llvmpipe', 'nouveau', 'panfrost', 'r300', 'r600', 'radeonsi',
     'rocket', 'softpipe', 'svga', 'tegra', 'v3d', 'vc4', 'virgl', 'zink',
   ],
   description : 'List of gallium drivers to build. If this is set to auto ' +
@@ -194,7 +194,7 @@ option(
   value : ['auto'],
   choices : ['auto', 'amd', 'broadcom', 'freedreno', 'intel', 'intel_hasvk',
              'panfrost', 'swrast', 'virtio', 'imagination',
-             'microsoft-experimental', 'nouveau', 'asahi', 'gfxstream',
+             'microsoft-experimental', 'nouveau', 'asahi',
              'kosmickrisp', 'all'],
   description : 'List of vulkan drivers to build. If this is set to auto ' +
                 'all drivers applicable to the target OS/architecture ' +
@@ -916,7 +916,8 @@ option(
   'virtgpu_kumquat',
   type : 'boolean',
   value : false,
-  description : 'Build virtgpu_kumquat (only useful with gfxstream currently)'
+  deprecated : true,
+  description : 'Does nothing, left here for a while to avoid build breakages.'
 )
 
 option(

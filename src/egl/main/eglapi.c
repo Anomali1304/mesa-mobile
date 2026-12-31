@@ -722,10 +722,15 @@ eglInitialize(EGLDisplay dpy, EGLint *major, EGLint *minor)
          }
       }
 
-      disp->Initialized = EGL_TRUE;
-
       /* limit to APIs supported by core */
       disp->ClientAPIs &= _EGL_API_ALL_BITS;
+
+      if (disp->ClientAPIs == 0) {
+         Driver.Terminate(disp);
+         RETURN_EGL_ERROR(disp, EGL_NOT_INITIALIZED, EGL_FALSE);
+      }
+
+      disp->Initialized = EGL_TRUE;
 
       /* EGL_KHR_get_all_proc_addresses is a corner-case extension. The spec
        * classifies it as an EGL display extension, though conceptually it's an
@@ -1314,6 +1319,16 @@ eglDestroySurface(EGLDisplay dpy, EGLSurface surface)
    RETURN_EGL_EVAL(disp, ret);
 }
 
+static EGLBoolean
+_eglQuerySurfaceAttrib(struct _egl_display *disp, struct _egl_surface *surf,
+                       EGLint attribute, EGLint *value)
+{
+   if (Driver.QuerySurface)
+      return Driver.QuerySurface(disp, surf, attribute, value);
+
+   return _eglQuerySurface(disp, surf, attribute, value);
+}
+
 PUBLIC EGLBoolean EGLAPIENTRY
 eglQuerySurface(EGLDisplay dpy, EGLSurface surface, EGLint attribute,
                 EGLint *value)
@@ -1325,10 +1340,19 @@ eglQuerySurface(EGLDisplay dpy, EGLSurface surface, EGLint attribute,
    _EGL_FUNC_START(disp, EGL_OBJECT_SURFACE_KHR, surf);
    _EGL_CHECK_SURFACE(disp, surf, EGL_FALSE);
 
-   if (Driver.QuerySurface)
-      ret = Driver.QuerySurface(disp, surf, attribute, value);
-   else
-      ret = _eglQuerySurface(disp, surf, attribute, value);
+   if (attribute == EGL_BUFFER_AGE_EXT) {
+      /* The age is that of the next back buffer, so on Android this dequeues a
+       * window buffer and can block until the consumer releases one. The
+       * consumer may in turn wait for another thread of this process that is
+       * about to call into EGL, so don't hold the display lock meanwhile.
+       * The query is only valid for the calling thread's current draw surface.
+       */
+      egl_relax (disp, &surf->Resource) {
+         ret = _eglQuerySurfaceAttrib(disp, surf, attribute, value);
+      }
+   } else {
+      ret = _eglQuerySurfaceAttrib(disp, surf, attribute, value);
+   }
 
    RETURN_EGL_EVAL(disp, ret);
 }

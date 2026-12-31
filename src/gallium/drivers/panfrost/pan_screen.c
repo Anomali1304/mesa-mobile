@@ -10,6 +10,10 @@
 #include "draw/draw_context.h"
 #include "pipe/p_defines.h"
 #include "pipe/p_screen.h"
+#include "util/detect_os.h"
+#if DETECT_OS_ANDROID
+#include <sys/prctl.h>
+#endif
 #include "util/format/u_format.h"
 #include "util/format/u_format_s3tc.h"
 #include "util/os_misc.h"
@@ -56,6 +60,8 @@ DEBUG_GET_ONCE_BOOL_OPTION(pan_gl_emulated_stages, "PAN_GL_EMULATED_STAGES", tru
 /* PAN_ANDROID_BCN=1 (debug.mesa.pan.android.bcn=1) re-enables the desktop
  * block-compressed formats on Android; see panfrost_is_format_supported(). */
 DEBUG_GET_ONCE_BOOL_OPTION(pan_android_bcn, "PAN_ANDROID_BCN", false)
+DEBUG_GET_ONCE_BOOL_OPTION(pan_android_no_arm_vendor,
+                           "PAN_ANDROID_NO_ARM_VENDOR", false)
 #endif
 
 /* clang-format off */
@@ -88,9 +94,37 @@ panfrost_get_name(struct pipe_screen *screen)
    return pan_screen(screen)->renderer_string;
 }
 
+#if DETECT_OS_ANDROID
+/* Skia knows from GL_VENDOR whether a GPU is tile based, and "Mesa" is not on
+ * its list (GrGLUtil.cpp, get_vendor()). It then loads the stencil buffer of its
+ * multisampled masks from memory in every pass instead of clearing it, 4.2
+ * million pixels with 4 samples in every frame of some Android apps. ARM is who
+ * made this GPU, and GL_VERSION still says Mesa, which Skia wants to see to
+ * leave out its workarounds for ARM's driver.
+ *
+ * Games look at GL_VENDOR too, so say it only to Android's own users of Skia:
+ * HWUI, on a thread with this name in every app, and SurfaceFlinger. */
+static bool
+panfrost_is_android_skia_thread(void)
+{
+   char name[16] = "";
+
+   if (prctl(PR_GET_NAME, name, 0, 0, 0))
+      return false;
+
+   return !strcmp(name, "RenderThread") || !strcmp(name, "RenderEngine");
+}
+#endif
+
 static const char *
 panfrost_get_vendor(struct pipe_screen *screen)
 {
+#if DETECT_OS_ANDROID
+   if (!debug_get_option_pan_android_no_arm_vendor() &&
+       panfrost_is_android_skia_thread())
+      return "ARM";
+#endif
+
    return "Mesa";
 }
 
@@ -222,6 +256,11 @@ panfrost_is_format_supported(struct pipe_screen *screen,
          return dev->arch >= 9 && dev->arch < 14 &&
                 !(bind & ~(PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW)) &&
                 target == PIPE_TEXTURE_2D && sample_count <= 1;
+
+      /* The format table has every YUV format as a render target, but there is
+       * no render target descriptor for the others. */
+      if (pan_format_is_yuv(format))
+         return false;
    }
 
    /* Check we support the format with the given bind */
@@ -295,14 +334,8 @@ panfrost_query_compression_rates(struct pipe_screen *screen,
    *count = pan_afrc_query_rates(format, max, rates);
 }
 
-struct panfrost_yuv_format_lowering {
-   unsigned nres;
-   enum pipe_format res_formats[3];
-};
-
-static struct panfrost_yuv_format_lowering
-panfrost_lower_yuv_format(struct panfrost_device *dev,
-                          enum pipe_format format)
+struct panfrost_yuv_format_lowering
+panfrost_lower_yuv_format(struct panfrost_device *dev, enum pipe_format format)
 {
    assert(util_format_is_yuv(format));
 
@@ -723,7 +756,7 @@ panfrost_init_compute_caps(struct panfrost_screen *screen)
     * the GLES3.1 spec minimum is 128, so we report 128 and limit
     * the register allocation of affected compute kernels.
     */
-   unsigned max_wg_size = dev->kmod.dev->props.max_threads_per_wg;
+   unsigned max_wg_size = pan_max_threads_per_wg(&dev->kmod.dev->props);
 
    if (dev->arch < 6)
       max_wg_size = 128;

@@ -126,6 +126,7 @@ static const nir_shader_compiler_options ir3_base_options = {
    .lower_fmod = true,
    .lower_fdiv = true,
    .lower_isign = true,
+   .lower_find_lsb = true,
    .lower_ifind_msb = true,
    .lower_ufind_msb = true,
    .lower_mul_high = true,
@@ -157,9 +158,18 @@ static const nir_shader_compiler_options ir3_base_options = {
    .lower_pack_64_4x16 = true,
    .lower_to_scalar = true,
    .has_find_msb_rev = true,
+   .has_imad8 = true,
+   .has_imad16 = true,
    .has_imul24 = true,
    .has_umul24 = true,
-   .has_umul_16x16 = true,
+   .has_umad24 = true,
+
+    /* umul24 can be fused to umad24, there is no known umad version
+     * that does 16bit * 16bit + 32bit.
+     */
+   .has_umul_16x16 = false,
+
+   .has_umul_32x16 = true,
    .has_icsel_eqz32 = true,
    .has_icsel_eqz16 = true,
    .has_fsub = true,
@@ -356,10 +366,12 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
          compiler->info->wave_granularity + compiler->info->cs_shared_mem_size;
    }
 
-   /* This is just a guess for a4xx. */
+   /* MEMSIZEPERITEM units; matches the a3xx/a4xx blobs' frame sizes. */
    compiler->pvtmem_per_fiber_align = compiler->gen >= 4 ? 512 : 128;
-   /* TODO: implement private memory on earlier gen's */
-   compiler->has_pvtmem = compiler->gen >= 5;
+   /* Max MEMSIZEPERITEM is 128 on a6xx+.. likely the same on earlier
+    * gens, the only different is the units it is in (128 vs 512)
+    */
+   compiler->max_pvtmem_size = 128 * compiler->pvtmem_per_fiber_align;
 
    compiler->has_isam_ssbo = compiler->gen >= 6;
 
@@ -402,6 +414,16 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
    /* MGEN.B doesn't seem to produce useful results on FD307 */
    compiler->nir_options.has_bfm = compiler->gen >= 4;
 
+   /* cbits.b, bfrev.b and clz.s do not write their result on a306, and
+    * clz.b returns 32 (not -1) for an input of 0, which is uclz.
+    */
+   if (compiler->gen == 3) {
+      compiler->nir_options.lower_bit_count = true;
+      compiler->nir_options.lower_bitfield_reverse = true;
+      compiler->nir_options.has_find_msb_rev = false;
+      compiler->nir_options.has_uclz = true;
+   }
+
    if (compiler->gen >= 6) {
       compiler->nir_options.force_indirect_unrolling = nir_var_all,
       compiler->nir_options.lower_device_index_to_zero = true;
@@ -427,13 +449,16 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
       compiler->nir_options.force_indirect_unrolling = nir_var_all;
    }
 
+   if (dev_info->props.has_mad32_bf16)
+      compiler->nir_options.has_bffmad_mixed_ir3 = true;
+
    if (compiler->gen >= 5) {
       /* keep in sync with vk_properties */
       compiler->nir_options.max_workgroup_count[0] =
          compiler->nir_options.max_workgroup_count[1] =
          compiler->nir_options.max_workgroup_count[2] = 65535;
       compiler->nir_options.max_workgroup_invocations =
-         dev_info->threadsize_base * dev_info->max_waves;
+         dev_info->threadsize_base * dev_info->max_wg_waves;
       if ((compiler->gen >= 6) && dev_info->props.supports_double_threadsize)
          compiler->nir_options.max_workgroup_invocations *= 2;
 

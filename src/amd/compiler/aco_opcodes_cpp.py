@@ -56,7 +56,12 @@ extern const aco::Info instr_info = {
       ${instructions[name].op.gfx12},
       % endfor
    },
-   std::bitset<${len(opcode_names)}>("${is_atomic}"),
+   {
+      % for name in opcode_names:
+      ${instructions[name].op.gfx13},
+      % endfor
+   },
+   bitset<${len(opcode_names)}>("${is_atomic}"),
    {
       % for name in opcode_names:
       "${name}",

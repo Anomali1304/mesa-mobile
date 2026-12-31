@@ -7,12 +7,15 @@
 #include "amdgpu_virtio_private.h"
 
 #include "util/bitscan.h"
+#include "util/detect_os.h"
 #include "util/log.h"
 #include "util/os_file.h"
 #include "util/u_debug.h"
 #include "util/u_sync_provider.h"
 
+#if !DETECT_OS_WINDOWS
 #include <xf86drm.h>
+#endif
 
 /* amdvgpu_device manage the virtual GPU.
  *
@@ -24,6 +27,7 @@
 static simple_mtx_t dev_mutex = SIMPLE_MTX_INITIALIZER;
 static amdvgpu_device_handle dev_list;
 
+#if !DETECT_OS_WINDOWS
 static int fd_compare(int fd1, int fd2)
 {
    char *name1 = drmGetPrimaryDeviceNameFromFd(fd1);
@@ -42,6 +46,7 @@ static int fd_compare(int fd1, int fd2)
 
    return result;
 }
+#endif
 
 static void amdvgpu_device_reference(struct amdvgpu_device **dst,
                                      struct amdvgpu_device *src)
@@ -97,9 +102,12 @@ int amdvgpu_device_deinitialize(amdvgpu_device_handle dev) {
 int amdvgpu_device_initialize(int fd, uint32_t *drm_major, uint32_t *drm_minor,
                               amdvgpu_device_handle* dev_out,
                               struct util_sync_provider **p) {
+#if DETECT_OS_WINDOWS
+   UNREACHABLE("stub: amdvgpu_device_initialize");
+#else
    simple_mtx_lock(&dev_mutex);
    amdvgpu_device_handle dev;
-   uint8_t gfx_ip_version_major = 0;
+   uint32_t gfx_version = 0;
    uint32_t va_mgr_flags = 0;
 
    for (dev = dev_list; dev; dev = dev->next)
@@ -124,6 +132,7 @@ int amdvgpu_device_initialize(int fd, uint32_t *drm_major, uint32_t *drm_minor,
    struct vdrm_device *vdev = vdrm_device_connect(fd, VIRTGPU_DRM_CONTEXT_AMDGPU);
    if (vdev == NULL) {
       mesa_loge("vdrm_device_connect failed\n");
+      close(fd);
       simple_mtx_unlock(&dev_mutex);
       return -1;
    }
@@ -175,16 +184,25 @@ int amdvgpu_device_initialize(int fd, uint32_t *drm_major, uint32_t *drm_minor,
          dev->virtio_ring_mapping[i] = next_ring_idx;
          next_ring_idx += count;
 
-         if (i == AMD_IP_GFX)
-            gfx_ip_version_major = ip_info.hw_ip_version_major;
+         if (i == AMD_IP_GFX) {
+            if (ip_info.ip_discovery_version)
+               gfx_version = ip_info.ip_discovery_version;
+            else
+               gfx_version = ip_info.hw_ip_version_major << 16 |
+                             ip_info.hw_ip_version_minor << 8;
+         }
       }
    }
    /* VIRTGPU_CONTEXT_PARAM_NUM_RINGS is hardcoded for now. */
    assert(next_ring_idx <= 64);
    dev->num_virtio_rings = next_ring_idx - 1;
 
-   if (gfx_ip_version_major >= 6 && gfx_ip_version_major <= 12 &&
-       gfx_ip_version_major != 9)
+   const uint8_t gfx_major = (gfx_version >> 16) & 0xff;
+   const uint8_t gfx_minor = (gfx_version >> 8) & 0xff;
+   const uint8_t gfx_rev = gfx_version & 0xff;
+
+   if (gfx_major >= 6 && gfx_major <= 12 && gfx_major != 9 &&
+       !(gfx_major == 11 && gfx_minor == 5 && gfx_rev == 6))
       va_mgr_flags |= AMDGPU_VA_MGR_RESERVE_HALF_VA_FOR_PRT;
 
    dev->va_mgr = amdgpu_va_manager_alloc();
@@ -208,4 +226,5 @@ init_sync_provider:
       *p = util_sync_provider_drm(dev->fd);
 
    return 0;
+#endif
 }

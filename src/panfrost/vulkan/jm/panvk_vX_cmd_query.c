@@ -129,6 +129,12 @@ panvk_per_arch(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
    panvk_emit_clear_queries(cmd, pool, false, firstQuery, queryCount);
 }
 
+static uint32_t
+query_view_count(const struct panvk_cmd_buffer *cmd)
+{
+   return MAX2(util_bitcount(cmd->state.gfx.render.view_mask), 1);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
                                    VkPipelineStageFlags2 stage,
@@ -146,8 +152,7 @@ panvk_per_arch(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
          p_atomic_set(&cached_split_batch, split_batch);
       }
 
-      const uint32_t count =
-         MAX2(util_bitcount(cmd->state.gfx.render.view_mask), 1);
+      const uint32_t count = query_view_count(cmd);
       assert(query <= pool->vk.query_count &&
              count <= pool->vk.query_count - query);
 
@@ -198,14 +203,27 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
        cmd->cur_batch->query_batch)
       panvk_per_arch(cmd_close_batch)(cmd);
 
-   if (cmd->cur_batch && cmd->cur_batch->query_batch &&
-       panvk_batch_job_count(cmd->cur_batch) >=
-          UINT16_MAX - pool->reports_per_query - 2)
+   const uint32_t count = query_view_count(cmd);
+   const uint32_t reports = count * pool->reports_per_query;
+   assert(query <= pool->vk.query_count &&
+          count <= pool->vk.query_count - query);
+
+   if (cmd->cur_batch && panvk_batch_job_count(cmd->cur_batch) >=
+                            UINT16_MAX - reports - count - 1)
       panvk_per_arch(cmd_close_batch)(cmd);
 
    bool had_batch;
    struct panvk_batch *batch = open_batch(cmd, &had_batch);
    uint64_t report_addr = panvk_query_report_dev_addr(pool, query);
+
+   /* All views accumulate into the first query. Clear the entire range so
+    * the remaining queries contribute zero, even after a host reset.
+    */
+   for (uint32_t i = 0; i < reports; i++) {
+      panvk_emit_write_job(
+         cmd, batch, MALI_WRITE_VALUE_TYPE_IMMEDIATE_64,
+         report_addr + i * sizeof(struct panvk_query_report), 0);
+   }
 
    switch (pool->vk.query_type) {
 #if PAN_ARCH == 9
@@ -213,11 +231,6 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
       /* PATCH v9: counters start at zero; draws and dispatches add to them
        * (panlib_stats_add), fragment shader invocations use the occlusion
        * counter while no occlusion query needs it. */
-      for (unsigned i = 0; i < pool->reports_per_query; i++) {
-         panvk_emit_write_job(
-            cmd, batch, MALI_WRITE_VALUE_TYPE_IMMEDIATE_64,
-            report_addr + i * sizeof(struct panvk_query_report), 0);
-      }
       cmd->state.stats.addr = report_addr;
       cmd->state.stats.mask = pool->vk.pipeline_statistics;
       cmd->state.stats.owns_oq = false;
@@ -241,18 +254,6 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
                                                ? MALI_OCCLUSION_MODE_COUNTER
                                                : MALI_OCCLUSION_MODE_PREDICATE;
       gfx_state_set_dirty(cmd, OQ);
-
-      /* From the Vulkan spec:
-       *
-       *   "When an occlusion query begins, the count of passing samples
-       *    always starts at zero."
-       *
-       */
-      for (unsigned i = 0; i < pool->reports_per_query; i++) {
-         panvk_emit_write_job(
-            cmd, batch, MALI_WRITE_VALUE_TYPE_IMMEDIATE_64,
-            report_addr + i * sizeof(struct panvk_query_report), 0);
-      }
       break;
    }
    default:
@@ -322,14 +323,17 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
       UNREACHABLE("Unsupported query type");
    }
 
-   uint64_t available_addr = panvk_query_available_dev_addr(pool, query);
    if (defer && !pan_env_flag("PANVK_DEFER_OQ_EARLY_CONTROL")) {
       batch = panvk_per_arch(cmd_query_batch)(cmd);
       if (!batch)
          return;
    }
-   panvk_emit_write_job(cmd, batch, MALI_WRITE_VALUE_TYPE_IMMEDIATE_32,
-                        available_addr, 1);
+
+   const uint32_t count = query_view_count(cmd);
+   for (uint32_t i = 0; i < count; i++) {
+      panvk_emit_write_job(cmd, batch, MALI_WRITE_VALUE_TYPE_IMMEDIATE_32,
+                           panvk_query_available_dev_addr(pool, query + i), 1);
+   }
 
    close_batch(cmd, had_batch);
 }

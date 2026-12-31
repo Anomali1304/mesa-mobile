@@ -11,7 +11,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bitset>
 #include <map>
 #include <optional>
 #include <vector>
@@ -116,25 +115,25 @@ struct PhysRegIterator {
 };
 
 struct vector_info {
-   vector_info() : is_weak(false), index(0), num_parts(0), parts(NULL) {}
+   vector_info() : is_weak(false), index(0) {}
    vector_info(Instruction* instr, unsigned idx, unsigned start = 0, bool weak = false)
-       : is_weak(weak), index(idx),
-         num_parts(instr->operands.size() - start - (instr_disables_wqm(instr) * 2)),
-         parts(instr->operands.begin() + start)
+       : is_weak(weak), index(idx)
    {
-      if (parts[0].isVectorAligned()) {
+      int num_parts = instr->operands.size() - start - (instr_disables_wqm(instr) * 2);
+      if (instr->operands[start].isVectorAligned()) {
          num_parts = 1;
-         while (parts[num_parts - 1].isVectorAligned())
+         while (instr->operands[start + num_parts - 1].isVectorAligned())
             num_parts++;
       }
+
+      parts = span<Operand, uint32_t>(instr->operands, start, num_parts);
    }
 
    /* If true, then we should stop trying to form a vector if anything goes wrong. Useful for when
     * the cost of failing does not introduce copies. */
    bool is_weak;
    uint16_t index;
-   uint32_t num_parts;
-   Operand* parts;
+   span<Operand, uint32_t> parts;
 };
 
 struct vector_operand {
@@ -160,10 +159,10 @@ struct ra_ctx {
    uint16_t max_used_sgpr = 0;
    uint16_t max_used_vgpr = 0;
    RegisterDemand limit;
-   std::bitset<512> war_hint;
+   bitset<512> war_hint;
    PhysRegIterator rr_sgpr_it;
    PhysRegIterator rr_vgpr_it;
-   BITSET_DECLARE(preserved, 512) = {};
+   bitset<512> preserved;
 
    uint16_t sgpr_start;
    uint16_t sgpr_bounds;
@@ -1064,7 +1063,7 @@ get_reg_simple(ra_ctx& ctx, const RegisterFile& reg_file, DefInfo info,
             found = false;
             break;
          }
-         num_preserved += BITSET_TEST(ctx.preserved, reg);
+         num_preserved += ctx.preserved[reg];
       }
       if (!found)
          continue;
@@ -1110,7 +1109,7 @@ get_reg_simple(ra_ctx& ctx, const RegisterFile& reg_file, DefInfo info,
             if (reg_found) {
                PhysReg res{entry.first};
                res.reg_b += i;
-               best.emplace(res, BITSET_TEST(ctx.preserved, entry.first));
+               best.emplace(res, ctx.preserved[entry.first]);
                return best;
             }
          }
@@ -1174,12 +1173,11 @@ collect_vars(ra_ctx& ctx, RegisterFile& reg_file, const PhysRegInterval reg_inte
 }
 
 std::vector<unsigned>
-collect_vars_from_bitset(ra_ctx& ctx, RegisterFile& reg_file, const BITSET_DECLARE(set, 512))
+collect_vars_from_bitset(ra_ctx& ctx, RegisterFile& reg_file, const bitset<512>& set)
 {
    std::vector<unsigned> vars, vars2;
-   unsigned start, end;
-   BITSET_FOREACH_RANGE (start, end, set, 512) {
-      PhysRegInterval interval = PhysRegInterval{PhysReg{start}, end - start};
+   for (auto range : set.ranges()) {
+      PhysRegInterval interval = PhysRegInterval{PhysReg{range.first}, range.second - range.first};
       vars2 = collect_vars(ctx, reg_file, interval);
       vars.insert(vars.end(), vars2.begin(), vars2.end());
    }
@@ -1231,7 +1229,7 @@ get_reg_for_create_vector_copy(ra_ctx& ctx, RegisterFile& reg_file,
             PhysRegInterval reg_win{op.reg, op.rc.size()};
             if (!intersects(def_reg, reg_win) && op.reg != scc &&
                 reg_file.get_id(op.reg) == instr->operands[i].tempId() &&
-                !BITSET_TEST_RANGE(ctx.preserved, reg_win.lo(), reg_win.hi().reg() - 1)) {
+                !ctx.preserved.test_range(reg_win.lo(), reg_win.hi().reg() - 1)) {
                Definition pc_def = Definition(reg, info.rc);
                parallelcopies.emplace_back(instr->operands[i], pc_def);
                return std::make_pair(op.reg, 0);
@@ -1320,7 +1318,7 @@ get_regs_for_copies(ra_ctx& ctx, RegisterFile& reg_file, std::vector<parallelcop
          unsigned last_var = 0;
          bool found = true;
          for (PhysReg j : reg_win) {
-            num_preserved += BITSET_TEST(ctx.preserved, j.reg());
+            num_preserved += ctx.preserved[j.reg()];
 
             if (reg_file[j] == 0 || reg_file[j] == last_var)
                continue;
@@ -1404,7 +1402,7 @@ get_reg_impl(ra_ctx& ctx, const RegisterFile& reg_file, std::vector<parallelcopy
 
    /* mark and count killed operands */
    unsigned killed_ops = 0;
-   std::bitset<256> is_killed_operand; /* per-register */
+   bitset<256> is_killed_operand; /* per-register */
    for (unsigned j = 0; j < instr->operands.size(); j++) {
       Operand& op = instr->operands[j];
       if (op.isTemp() && op.isFirstKillBeforeDef() && bounds.contains(op.physReg()) &&
@@ -1453,7 +1451,7 @@ get_reg_impl(ra_ctx& ctx, const RegisterFile& reg_file, std::vector<parallelcopy
       bool found = true;
       bool aligned = rc == RegClass::v4 && reg_win.lo() % 4 == 0;
       for (const PhysReg j : reg_win) {
-         num_preserved += BITSET_TEST(ctx.preserved, j.reg());
+         num_preserved += ctx.preserved[j.reg()];
 
          /* dead operands effectively reduce the number of estimated moves */
          if (is_killed_operand[j & 0xFF]) {
@@ -1574,7 +1572,7 @@ get_reg_specified(ra_ctx& ctx, const RegisterFile& reg_file, RegClass rc,
    if (reg_file.test(reg, info.rc.bytes()))
       return false;
 
-   if (check_preserved && BITSET_TEST_RANGE(ctx.preserved, reg.reg(), reg.reg() + reg_win.size - 1))
+   if (check_preserved && ctx.preserved.test_range(reg.reg(), reg.reg() + reg_win.size - 1))
       return false;
 
    return true;
@@ -1709,14 +1707,12 @@ bool
 is_vector_intact(ra_ctx& ctx, const RegisterFile& reg_file, const vector_info& vec_info)
 {
    unsigned size = 0;
-   for (unsigned i = 0; i < vec_info.num_parts; i++)
-      size += vec_info.parts[i].bytes();
+   for (Operand op : vec_info.parts)
+      size += op.bytes();
 
    PhysReg first{512};
    int offset = 0;
-   for (unsigned i = 0; i < vec_info.num_parts; i++) {
-      Operand op = vec_info.parts[i];
-
+   for (Operand op : vec_info.parts) {
       if (ctx.assignments[op.tempId()].assigned) {
          PhysReg reg = ctx.assignments[op.tempId()].reg;
 
@@ -1759,8 +1755,9 @@ get_reg_vector(ra_ctx& ctx, const RegisterFile& reg_file, Temp temp, aco_ptr<Ins
        * - whether the operand is assigned and
        * - we can use the register relative to that operand
        */
-      for (unsigned i = 0; i < vec.num_parts; i++) {
+      for (unsigned i = 0; i < vec.parts.size(); i++) {
          const Operand& op = vec.parts[i];
+
          if (i != vec.index && op.isTemp() && op.getTemp().type() == temp.type() &&
              (ctx.assignments[op.tempId()].assigned ||
               ctx.assignments[op.tempId()].precolor_affinity)) {
@@ -2172,7 +2169,7 @@ get_reg_create_vector(ra_ctx& ctx, const RegisterFile& reg_file, Temp temp,
             }
          }
          avoid |= ctx.war_hint[j];
-         num_preserved += BITSET_TEST(ctx.preserved, j.reg());
+         num_preserved += ctx.preserved[j.reg()];
       }
 
       /* we cannot split live ranges of linear vgprs */
@@ -2377,8 +2374,8 @@ handle_fixed_operands(ra_ctx& ctx, RegisterFile& register_file,
    RegisterFile tmp_file(register_file);
    std::vector<struct parallelcopy> copies;
 
-   BITSET_DECLARE(live_reg_assigned, 128) = {0};
-   BITSET_DECLARE(mask, 128) = {0};
+   bitset<128> live_reg_assigned;
+   bitset<128> mask;
 
    for (unsigned i = 0; i < instr->operands.size(); i++) {
       Operand& op = instr->operands[i];
@@ -2388,7 +2385,7 @@ handle_fixed_operands(ra_ctx& ctx, RegisterFile& register_file,
 
       assert(op.isTemp());
       PhysReg src = ctx.assignments[op.tempId()].reg;
-      if (!BITSET_TEST(live_reg_assigned, i) && !op.isKill()) {
+      if (!live_reg_assigned[i] && !op.isKill()) {
          /* Figure out which register the temp will continue living in after the instruction. */
          PhysReg live_reg = op.physReg();
          bool found = false;
@@ -2425,7 +2422,7 @@ handle_fixed_operands(ra_ctx& ctx, RegisterFile& register_file,
             } else {
                instr->operands[j].setCopyKill(true);
             }
-            BITSET_SET(live_reg_assigned, j);
+            live_reg_assigned[j] = true;
          }
       }
 
@@ -2444,7 +2441,7 @@ handle_fixed_operands(ra_ctx& ctx, RegisterFile& register_file,
       if (!tmp_file.is_blocked(src))
          tmp_file.clear(src, op.regClass());
 
-      BITSET_SET(mask, i);
+      mask[i] = true;
 
       Operand pc_op(instr->operands[i].getTemp());
       pc_op.setFixed(src);
@@ -2452,12 +2449,11 @@ handle_fixed_operands(ra_ctx& ctx, RegisterFile& register_file,
       copies.emplace_back(pc_op, pc_def, op.isCopyKill() ? i : -1);
    }
 
-   if (BITSET_IS_EMPTY(mask))
+   if (mask.is_empty())
       return;
 
-   unsigned i;
    std::vector<unsigned> blocking_vars;
-   BITSET_FOREACH_SET (i, mask, instr->operands.size()) {
+   for (unsigned i : mask) {
       Operand& op = instr->operands[i];
       PhysRegInterval target{op.physReg(), op.size()};
       std::vector<unsigned> blocking_vars2 = collect_vars(ctx, tmp_file, target);
@@ -3174,15 +3170,17 @@ create_phi_vector_affinities(ra_ctx& ctx, aco_ptr<Instruction>& instr,
       return;
    vector_info& dest_vector = it->second;
 
-   auto pair = vector_phis.try_emplace(dest_vector.parts, instr->operands.size(), dest_vector);
+   auto pair =
+      vector_phis.try_emplace(dest_vector.parts.begin(), instr->operands.size(), dest_vector);
    std::vector<vector_info>& src_vectors = pair.first->second;
    if (pair.second) {
       RegType type = instr->definitions[0].regClass().type();
 
       for (vector_info& src_vector : src_vectors) {
-         src_vector.parts =
-            (Operand*)ctx.memory.allocate(sizeof(Operand) * src_vector.num_parts, alignof(Operand));
-         for (unsigned j = 0; j < src_vector.num_parts; j++)
+         Operand* parts = (Operand*)ctx.memory.allocate(sizeof(Operand) * src_vector.parts.size(),
+                                                        alignof(Operand));
+         src_vector.parts = span<Operand, uint32_t>(parts, src_vector.parts.size());
+         for (unsigned j = 0; j < src_vector.parts.size(); j++)
             src_vector.parts[j] = Operand(RegClass::get(type, dest_vector.parts[j].bytes()));
       }
    }
@@ -3422,8 +3420,8 @@ get_affinities(ra_ctx& ctx)
    for (std::pair<uint32_t, Instruction*> pair : ctx.split_vectors) {
       Instruction* split = pair.second;
 
-      vector_info info;
-      info.num_parts = split->definitions.size();
+      Operand* parts = NULL;
+      uint32_t num_parts = split->definitions.size();
 
       unsigned num_temps = 0;
       for (unsigned i = 0; i < split->definitions.size(); i++) {
@@ -3432,19 +3430,20 @@ get_affinities(ra_ctx& ctx)
          if (!id || def.regClass().type() != split->operands[0].regClass().type())
             continue;
 
-         if (!info.parts) {
-            info.parts =
-               (Operand*)ctx.memory.allocate(sizeof(Operand) * info.num_parts, alignof(Operand));
+         if (!parts) {
+            parts = (Operand*)ctx.memory.allocate(sizeof(Operand) * num_parts, alignof(Operand));
             for (unsigned j = 0; j < split->definitions.size(); j++)
-               info.parts[j] = Operand(split->definitions[j].regClass());
+               parts[j] = Operand(split->definitions[j].regClass());
          }
 
-         info.parts[i] = Operand(Temp(id, ctx.program->temp_rc[id]));
+         parts[i] = Operand(Temp(id, ctx.program->temp_rc[id]));
          num_temps++;
       }
       if (!num_temps)
          continue;
 
+      vector_info info;
+      info.parts = span<Operand, uint32_t>(parts, num_parts);
       for (unsigned i = 0; i < split->definitions.size(); i++) {
          uint32_t id = info.parts[i].tempId();
          if (!id)
@@ -3478,7 +3477,7 @@ affinity_blocks_tied_def0(const ra_ctx& ctx, const RegisterFile& register_file,
    } else if (ctx.assignments[def_id].precolor_affinity) {
       if (ctx.assignments[def_id].reg != instr->operands[op_idx].physReg())
          return true;
-   } else if (BITSET_TEST(ctx.preserved, instr->operands[op_idx].physReg())) {
+   } else if (ctx.preserved[instr->operands[op_idx].physReg()]) {
       return true;
    }
    return false;
@@ -3736,7 +3735,7 @@ emit_parallel_copy_internal(ra_ctx& ctx, std::vector<parallelcopy>& parallelcopy
                                parallelcopy.size()));
    bool linear_vgpr = false;
    bool may_swap_sgprs = false;
-   std::bitset<256> sgpr_operands;
+   bitset<256> sgpr_operands;
    for (unsigned i = 0; i < parallelcopy.size(); i++) {
       linear_vgpr |= parallelcopy[i].op.regClass().is_linear_vgpr();
 
@@ -3858,14 +3857,13 @@ void
 handle_return(ra_ctx& ctx, aco_ptr<Instruction>& instr, std::vector<parallelcopy>& parallelcopy,
               RegisterFile& register_file)
 {
-   BITSET_DECLARE(preserved_regs, 512);
+   bitset<512> preserved_regs;
    ctx.program->callee_abi.preservedRegisters(preserved_regs);
 
    std::vector<unsigned> vars = collect_vars_from_bitset(ctx, register_file, preserved_regs);
 
-   unsigned start, end;
-   BITSET_FOREACH_RANGE (start, end, preserved_regs, 512)
-      register_file.block(PhysRegInterval{PhysReg{start}, end - start});
+   for (auto range : preserved_regs.ranges())
+      register_file.block(PhysRegInterval{PhysReg{range.first}, range.second - range.first});
 
    ASSERTED bool success = false;
    success = get_regs_for_copies(ctx, register_file, parallelcopy, vars, instr, PhysRegInterval{});
@@ -3875,7 +3873,7 @@ handle_return(ra_ctx& ctx, aco_ptr<Instruction>& instr, std::vector<parallelcopy
 }
 
 void
-handle_call(ra_ctx& ctx, aco_ptr<Instruction>& instr, BITSET_DECLARE(call_clobbered_regs, 512),
+handle_call(ra_ctx& ctx, aco_ptr<Instruction>& instr, const bitset<512>& call_clobbered_regs,
             std::vector<Instruction*>& vector_splits, std::vector<parallelcopy>& parallelcopy,
             RegisterFile& register_file)
 {
@@ -3884,9 +3882,8 @@ handle_call(ra_ctx& ctx, aco_ptr<Instruction>& instr, BITSET_DECLARE(call_clobbe
    std::vector<unsigned> vars = collect_vars_from_bitset(ctx, tmp_file, call_clobbered_regs);
 
    tmp_file.fill_killed_operands(instr.get());
-   unsigned start, end;
-   BITSET_FOREACH_RANGE (start, end, call_clobbered_regs, 512) {
-      PhysRegInterval interval = PhysRegInterval{PhysReg{start}, end - start};
+   for (auto range : call_clobbered_regs.ranges()) {
+      PhysRegInterval interval{PhysReg{range.first}, range.second - range.first};
       tmp_file.block(interval);
    }
 
@@ -4064,26 +4061,27 @@ register_allocation(Program* program, ra_test_policy policy)
          if (instr->opcode == aco_opcode::p_return)
             handle_return(ctx, instr, parallelcopy, register_file);
 
-         BITSET_DECLARE(call_clobbered_regs, 512);
+         std::optional<bitset<512>> call_clobbered_regs;
          if (instr->isCall()) {
             /* Calculate preserved registers, then invert */
-            instr->call().abi.preservedRegisters(call_clobbered_regs, ctx.limit);
+            call_clobbered_regs.emplace();
+            instr->call().abi.preservedRegisters(*call_clobbered_regs, ctx.limit);
             for (auto& op : instr->operands) {
                if (!op.isTemp() || !op.isPrecolored() || op.isClobbered())
                   continue;
                for (unsigned i = 0; i < op.size(); ++i)
-                  BITSET_SET(call_clobbered_regs, op.physReg().reg() + i);
+                  call_clobbered_regs->set(op.physReg().reg() + i);
             }
-            BITSET_NOT(call_clobbered_regs);
+            call_clobbered_regs->flip();
 
             /* Allow linear VGPRs in the clobbered range.
              * Linear VGPRs are spilled in spill_preserved, and the stack pointer is always
              * guaranteed to be preserved.
              */
-            BITSET_CLEAR_RANGE(call_clobbered_regs, 256 + ctx.vgpr_bounds - ctx.num_linear_vgprs,
-                               256 + ctx.vgpr_bounds);
+            const PhysRegInterval linear_vgprs = get_reg_bounds(ctx, RegType::vgpr, true);
+            call_clobbered_regs->clear_count(linear_vgprs.lo(), linear_vgprs.size);
 
-            handle_call(ctx, instr, call_clobbered_regs, post_vector_splits, parallelcopy,
+            handle_call(ctx, instr, *call_clobbered_regs, post_vector_splits, parallelcopy,
                         register_file);
          }
 
@@ -4106,9 +4104,8 @@ register_allocation(Program* program, ra_test_policy policy)
                /* re-enable the killed operands, so that we don't move the blocking vars there */
                tmp_file.fill_killed_operands(instr.get());
                if (instr->isCall()) {
-                  unsigned start, end;
-                  BITSET_FOREACH_RANGE (start, end, call_clobbered_regs, 512) {
-                     PhysRegInterval interval = PhysRegInterval{PhysReg{start}, end - start};
+                  for (auto range : call_clobbered_regs->ranges()) {
+                     PhysRegInterval interval{PhysReg{range.first}, range.second - range.first};
                      tmp_file.block(interval);
                   }
                }
@@ -4128,7 +4125,7 @@ register_allocation(Program* program, ra_test_policy policy)
 
             if (instr->opcode != aco_opcode::p_startpgm) {
                for (unsigned j = 0; j < definition.size(); j++)
-                  BITSET_CLEAR(ctx.preserved, definition.physReg() + j);
+                  ctx.preserved[definition.physReg() + j] = false;
             }
          }
 
@@ -4240,7 +4237,7 @@ register_allocation(Program* program, ra_test_policy policy)
 
             if (clear_preserved) {
                for (unsigned j = 0; j < definition->size(); j++)
-                  BITSET_CLEAR(ctx.preserved, definition->physReg() + j);
+                  ctx.preserved[definition->physReg() + j] = false;
             }
          }
 
@@ -4270,7 +4267,7 @@ register_allocation(Program* program, ra_test_policy policy)
 
          for (auto copy : parallelcopy) {
             for (unsigned j = 0; j < copy.def.size(); j++)
-               BITSET_CLEAR(ctx.preserved, copy.def.physReg() + j);
+               ctx.preserved[copy.def.physReg() + j] = false;
          }
 
          for (auto split : pre_vector_splits)

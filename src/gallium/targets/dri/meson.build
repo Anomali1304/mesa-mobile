@@ -61,8 +61,10 @@ libgallium_dri = shared_library(
     driver_kmsro, driver_v3d, driver_vc4, driver_freedreno, driver_etnaviv,
     driver_tegra, driver_i915, driver_svga, driver_virgl,
     driver_panfrost, driver_iris, driver_lima, driver_zink, driver_d3d12,
-    driver_asahi, driver_crocus, driver_rocket, driver_ethosu
+    driver_asahi, driver_crocus, driver_rocket, driver_ethosu, driver_earthqaic
   ],
+  # meson drops the rpath it finds in link_args at install when it equals a library directory, so install it again.
+  install_rpath : with_gallium_zink and host_machine.system() == 'darwin' ? with_vulkan_loader_rpath : '',
   install : true,
   name_suffix : libname_suffix,
 )

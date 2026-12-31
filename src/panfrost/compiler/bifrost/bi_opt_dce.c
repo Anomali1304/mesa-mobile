@@ -65,7 +65,7 @@ uint64_t MUST_CHECK
 bi_postra_liveness_ins(uint64_t live, bi_instr *ins)
 {
    bi_foreach_dest(ins, d) {
-      if (ins->dest[d].type == BI_INDEX_REGISTER) {
+      if (ins->dest[d].type == BI_INDEX_REGISTER && !ins->keep_half) {
          unsigned nr = bi_count_write_registers(ins, d);
          unsigned reg = ins->dest[d].value;
          live &= ~(BITFIELD64_MASK(nr) << reg);

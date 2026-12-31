@@ -74,7 +74,7 @@
 static char *
 drmGetFormatModifierName(uint64_t modifier)
 {
-   return NULL;
+   return strdup("");
 }
 
 #else
@@ -181,6 +181,9 @@ static const ac_block_extent gfx9_block_size_256B_3D_S[5] = {
    {2, 4, 4},
    {1, 4, 4},
 };
+
+static_assert(ARRAY_SIZE(gfx13_hw_swizzle_mode) == ADDR3_MAX_TYPE,
+              "gfx13_hw_swizzle_mode must match with Addr3SwizzleMode");
 
 struct ac_addrlib {
    ADDR_HANDLE handle;
@@ -697,6 +700,10 @@ bool ac_is_modifier_supported(const struct radeon_info *info,
 
    if (modifier == DRM_FORMAT_MOD_LINEAR)
       return true;
+
+   /* Apply workaround to hide modifiers with bit 31 set. */
+   if (options->wa_hide_bit31 && (modifier & BITFIELD64_BIT(31)))
+      return false;
 
    /* Tiling doesn't work with the 422 (SUBSAMPLED) formats. */
    if (util_format_is_subsampled_422(format))
@@ -1329,6 +1336,7 @@ static int gfx6_compute_level(struct ac_addrlib *addrlib, const struct ac_surf_c
    struct legacy_surf_dcc_level *dcc_level;
    ADDR_E_RETURNCODE ret;
    bool mode_has_htile = false;
+   bool type_has_dcc = true;
 
    AddrSurfInfoIn->mipLevel = level;
    AddrSurfInfoIn->width = u_minify(config->info.width, level);
@@ -1385,7 +1393,7 @@ static int gfx6_compute_level(struct ac_addrlib *addrlib, const struct ac_surf_c
 
    surf_level = is_stencil ? &surf->u.legacy.zs.stencil_level[level] : &surf->u.legacy.level[level];
    dcc_level = &surf->u.legacy.color.dcc_level[level];
-   surf_level->offset_256B = align64(surf->surf_size, AddrSurfInfoOut->baseAlign) / 256;
+   surf_level->offset_256B = align64(surf->total_size, AddrSurfInfoOut->baseAlign) / 256;
    surf_level->slice_size_dw = AddrSurfInfoOut->sliceSize / 4;
    surf_level->nblk_x = AddrSurfInfoOut->pitch;
    surf_level->nblk_y = AddrSurfInfoOut->height;
@@ -1404,10 +1412,12 @@ static int gfx6_compute_level(struct ac_addrlib *addrlib, const struct ac_surf_c
       break;
    }
 
-   if (is_stencil)
+   if (is_stencil) {
       surf->u.legacy.zs.stencil_tiling_index[level] = AddrSurfInfoOut->tileIndex;
-   else
+   } else {
       surf->u.legacy.tiling_index[level] = AddrSurfInfoOut->tileIndex;
+      type_has_dcc = AddrSurfInfoOut->tileIndex == -1 || AddrSurfInfoOut->tileType != ADDR_THICK;
+   }
 
    if (AddrSurfInfoIn->flags.prt) {
       if (level == 0) {
@@ -1422,14 +1432,14 @@ static int gfx6_compute_level(struct ac_addrlib *addrlib, const struct ac_surf_c
       }
    }
 
-   surf->surf_size = (uint64_t)surf_level->offset_256B * 256 + AddrSurfInfoOut->surfSize;
+   surf->total_size = (uint64_t)surf_level->offset_256B * 256 + AddrSurfInfoOut->surfSize;
 
    /* Clear DCC fields at the beginning. */
    if (!AddrSurfInfoIn->flags.depth && !AddrSurfInfoIn->flags.stencil)
       dcc_level->dcc_offset = 0;
 
    /* The previous level's flag tells us if we can use DCC for this level. */
-   if (AddrSurfInfoIn->flags.dccCompatible && (level == 0 || AddrDccOut->subLvlCompressible)) {
+   if (AddrSurfInfoIn->flags.dccCompatible && (level == 0 || AddrDccOut->subLvlCompressible) && type_has_dcc) {
       bool prev_level_clearable = level == 0 || AddrDccOut->dccRamSizeAligned;
 
       AddrDccIn->colorSurfSize = AddrSurfInfoOut->surfSize;
@@ -1941,12 +1951,20 @@ static void gfx6_fill_addr_info_from_surf(const struct ac_addrlib *const addrlib
    AddrSurfInfoIn->flags.tcCompatible = (surf->flags & RADEON_SURF_TC_COMPATIBLE_HTILE) != 0;
    AddrSurfInfoIn->flags.prt = (surf->flags & RADEON_SURF_PRT) != 0;
 
-   /* Only degrade the tile mode for space if TC-compatible HTILE hasn't been
-    * requested, because TC-compatible HTILE requires 2D tiling.
+   /* Only degrade the tile mode for space if the HW allows it: TC-compatible
+    * HTILE, MSAA and FMASK require 2D tiling, and forced swizzle modes must
+    * be kept. Skipping 3D in the default mode is only for performance.
     */
-   AddrSurfInfoIn->flags.opt4Space = !AddrSurfInfoIn->flags.tcCompatible && !config->is_3d &&
-                                     !AddrSurfInfoIn->flags.fmask && config->info.samples <= 1 &&
-                                     !(surf->flags & RADEON_SURF_FORCE_SWIZZLE_MODE);
+   const bool can_degrade_tile_mode = !AddrSurfInfoIn->flags.tcCompatible &&
+                                      !AddrSurfInfoIn->flags.fmask &&
+                                      config->info.samples <= 1 &&
+                                      !(surf->flags & RADEON_SURF_FORCE_SWIZZLE_MODE);
+
+   if (config->tiling_opt_mode == RADEON_TILING_OPT_MODE_DEFAULT) {
+      AddrSurfInfoIn->flags.opt4Space = !config->is_3d && can_degrade_tile_mode;
+   } else if (config->tiling_opt_mode == RADEON_TILING_OPT_MODE_MIN_SPACE) {
+      AddrSurfInfoIn->flags.minimizeAlignment = can_degrade_tile_mode;
+   }
 
    /* DCC notes:
     * - If we add MSAA support, keep in mind that CB can't decompress 8bpp
@@ -1998,7 +2016,7 @@ static void gfx6_fill_addr_info_from_surf(const struct ac_addrlib *const addrlib
     * for shared resources. This is for 2D tiling only.
     */
    if (!(surf->flags & RADEON_SURF_Z_OR_SBUFFER) &&
-       AddrSurfInfoIn->tileMode >= ADDR_TM_2D_TILED_THIN1 && surf->u.legacy.bankw &&
+       AddrSurfInfoIn->tileMode == ADDR_TM_2D_TILED_THIN1 && surf->u.legacy.bankw &&
        surf->u.legacy.bankh && surf->u.legacy.mtilea && surf->u.legacy.tile_split) {
       /* If any of these parameters are incorrect, the calculation
        * will fail.
@@ -2010,6 +2028,7 @@ static void gfx6_fill_addr_info_from_surf(const struct ac_addrlib *const addrlib
       AddrTileInfoIn->tileSplitBytes = surf->u.legacy.tile_split;
       AddrTileInfoIn->pipeConfig = surf->u.legacy.pipe_config + 1; /* +1 compared to GB_TILE_MODE */
       AddrSurfInfoIn->flags.opt4Space = 0;
+      AddrSurfInfoIn->flags.minimizeAlignment = 0;
       AddrSurfInfoIn->pTileInfo = AddrTileInfoIn;
 
       /* If AddrSurfInfoIn.pTileInfo is set, Addrlib doesn't set
@@ -2312,9 +2331,11 @@ static int gfx6_compute_surface(struct ac_addrlib *const addrlib,
    surf->has_stencil = !!(surf->flags & RADEON_SURF_SBUFFER);
    surf->num_meta_levels = 0;
    surf->surf_size = 0;
+   surf->stencil_surf_size = 0;
    surf->meta_size = 0;
    surf->meta_slice_size = 0;
    surf->meta_alignment_log2 = 0;
+   surf->total_size = 0;
 
    const bool only_stencil =
       (surf->flags & RADEON_SURF_SBUFFER) && !(surf->flags & RADEON_SURF_ZBUFFER);
@@ -2348,6 +2369,8 @@ static int gfx6_compute_surface(struct ac_addrlib *const addrlib,
          if (r)
             return r;
       }
+
+      surf->surf_size = surf->total_size;
    }
 
    /* Calculate texture layout information for stencil. */
@@ -2386,6 +2409,33 @@ static int gfx6_compute_surface(struct ac_addrlib *const addrlib,
             if (AddrSurfInfoOut.tileMode >= ADDR_TM_2D_TILED_THIN1) {
                surf->u.legacy.stencil_tile_split = AddrSurfInfoOut.pTileInfo->tileSplitBytes;
             }
+         }
+      }
+
+      surf->stencil_surf_size = surf->total_size -
+                                ((uint64_t)surf->u.legacy.zs.stencil_level[0].offset_256B << 8);
+   }
+
+   /* Fixup first mip tail level for sparse images when unaligned mip size isn't supported. */
+   if ((surf->flags & RADEON_SURF_PRT) && !info->has_sparse_unaligned_mip_size) {
+      for (level = 0; level < config->info.levels; level++) {
+         const uint32_t level_width = DIV_ROUND_UP(u_minify(config->info.width, level), surf->blk_w);
+         const uint32_t level_height = DIV_ROUND_UP(u_minify(config->info.height, level), surf->blk_h);
+
+         /* GFX6 doesn't support any of the PRT tiled modes and uses
+          * the normal tiling modes instead (see SiLib::HwlOverrideTileMode),
+          * and doesn't have a macro tile mode table.
+          * Thus, it doesn't support unaligned sparse mip sizes, which means that
+          * any mip level whose size isn't aligned to the PRT tile size
+          * must be placed in the mip tail region.
+          *
+          * Find the first mip level whose size isn't aligned to the PRT tile size
+          * and mark that as the first mip tail level (unless it's already in the mip tail).
+          */
+         if (!util_is_aligned(level_width, surf->prt_tile_width) ||
+             !util_is_aligned(level_height, surf->prt_tile_height)) {
+            surf->first_mip_tail_level = MIN2(surf->first_mip_tail_level, level);
+            break;
          }
       }
    }
@@ -2514,6 +2564,7 @@ static int gfx6_compute_surface(struct ac_addrlib *const addrlib,
 static int gfx9_get_preferred_swizzle_mode(struct ac_addrlib *addrlib, const struct radeon_info *info,
                                            struct radeon_surf *surf,
                                            ADDR2_COMPUTE_SURFACE_INFO_INPUT *in, bool is_fmask,
+                                           enum radeon_tiling_opt_mode tiling_opt_mode,
                                            AddrSwizzleMode *swizzle_mode)
 {
    ADDR_E_RETURNCODE ret;
@@ -2573,6 +2624,13 @@ static int gfx9_get_preferred_swizzle_mode(struct ac_addrlib *addrlib, const str
       sin.forbiddenBlock.macroThin64KB = 1;
       sin.forbiddenBlock.macroThick64KB = 1;
    }
+
+   /* Keep linear for very thin textures (it's the smallest) and for 96-bit
+    * formats (it's the only supported mode).
+    */
+   if (tiling_opt_mode == RADEON_TILING_OPT_MODE_MIN_SPACE && in->height > 2 &&
+       in->format != ADDR_FMT_32_32_32)
+      sin.forbiddenBlock.linear = 1;
 
    if (info->gfx_level >= GFX11) {
       /* Ban 256KB for non-MSAA images because it seems to hurt more than it
@@ -2923,7 +2981,8 @@ static int gfx9_compute_miptree(struct ac_addrlib *addrlib, const struct radeon_
          out.epitchIsHeight ? out.mipChainHeight - 1 : out.mipChainPitch - 1;
       surf->surf_alignment_log2 = MAX2(surf->surf_alignment_log2, util_logbase2(out.baseAlign));
       surf->u.gfx9.zs.stencil_offset = align(surf->surf_size, out.baseAlign);
-      surf->surf_size = surf->u.gfx9.zs.stencil_offset + out.surfSize;
+      surf->stencil_surf_size = out.surfSize;
+      surf->total_size = surf->u.gfx9.zs.stencil_offset + out.surfSize;
       return 0;
    }
 
@@ -2942,6 +3001,7 @@ static int gfx9_compute_miptree(struct ac_addrlib *addrlib, const struct radeon_
    surf->u.gfx9.surf_pitch = out.pitch;
    surf->u.gfx9.surf_height = out.height;
    surf->surf_size = out.surfSize;
+   surf->total_size = out.surfSize;
    surf->surf_alignment_log2 = util_logbase2(out.baseAlign);
 
    const int linear_alignment =
@@ -2961,6 +3021,7 @@ static int gfx9_compute_miptree(struct ac_addrlib *addrlib, const struct radeon_
        /* Adjust surf_slice_size and surf_size to reflect the change made to surf_pitch. */
       surf->u.gfx9.surf_slice_size = (uint64_t)surf->u.gfx9.surf_pitch * out.height * surf->bpe;
       surf->surf_size = surf->u.gfx9.surf_slice_size * in->numSlices;
+      surf->total_size = surf->surf_size;
 
       for (unsigned i = 0; i < in->numMipLevels; i++) {
          surf->u.gfx9.offset[i] = mip_info[i].offset;
@@ -3223,7 +3284,9 @@ static int gfx9_compute_miptree(struct ac_addrlib *addrlib, const struct radeon_
          fin.size = sizeof(ADDR2_COMPUTE_FMASK_INFO_INPUT);
          fout.size = sizeof(ADDR2_COMPUTE_FMASK_INFO_OUTPUT);
 
-         ret = gfx9_get_preferred_swizzle_mode(addrlib, info, surf, in, true, &fin.swizzleMode);
+         ret = gfx9_get_preferred_swizzle_mode(addrlib, info, surf, in, true,
+                                               config->tiling_opt_mode,
+                                               &fin.swizzleMode);
          if (ret != ADDR_OK)
             return ret;
 
@@ -3385,7 +3448,6 @@ static int gfx9_compute_surface(struct ac_addrlib *addrlib, const struct radeon_
    /* flags.texture currently refers to TC-compatible HTILE */
    AddrSurfInfoIn.flags.texture = (is_color_surface && !(surf->flags & RADEON_SURF_NO_TEXTURE)) ||
                                   (surf->flags & RADEON_SURF_TC_COMPATIBLE_HTILE);
-   AddrSurfInfoIn.flags.opt4space = 1;
    /* For GFX10+ MSAA PRT surface won't use the prt flag because it's not supported. */
    AddrSurfInfoIn.flags.prt = (surf->flags & RADEON_SURF_PRT) != 0 &&
                               (config->info.samples <= 1 || info->gfx_level < GFX10) &&
@@ -3397,6 +3459,12 @@ static int gfx9_compute_surface(struct ac_addrlib *addrlib, const struct radeon_
    AddrSurfInfoIn.numMipLevels = config->info.levels;
    AddrSurfInfoIn.numSamples = MAX2(1, config->info.samples);
    AddrSurfInfoIn.numFrags = AddrSurfInfoIn.numSamples;
+
+   if (config->tiling_opt_mode == RADEON_TILING_OPT_MODE_DEFAULT) {
+      AddrSurfInfoIn.flags.opt4space = 1;
+   } else if (config->tiling_opt_mode == RADEON_TILING_OPT_MODE_MIN_SPACE) {
+      AddrSurfInfoIn.flags.minimizeAlign = 1;
+   }
 
    if (!(surf->flags & RADEON_SURF_Z_OR_SBUFFER))
       AddrSurfInfoIn.numFrags = MAX2(1, config->info.storage_samples);
@@ -3517,6 +3585,7 @@ static int gfx9_compute_surface(struct ac_addrlib *addrlib, const struct radeon_
          }
 
          r = gfx9_get_preferred_swizzle_mode(addrlib, info, surf, &AddrSurfInfoIn, false,
+                                             config->tiling_opt_mode,
                                              &AddrSurfInfoIn.swizzleMode);
          if (r)
             return r;
@@ -3541,6 +3610,7 @@ static int gfx9_compute_surface(struct ac_addrlib *addrlib, const struct radeon_
    surf->num_meta_levels = 0;
    surf->surf_size = 0;
    surf->fmask_size = 0;
+   surf->total_size = 0;
    surf->meta_size = 0;
    surf->meta_slice_size = 0;
    surf->u.gfx9.surf_offset = 0;
@@ -3568,6 +3638,7 @@ static int gfx9_compute_surface(struct ac_addrlib *addrlib, const struct radeon_
 
       if (!AddrSurfInfoIn.flags.depth) {
          r = gfx9_get_preferred_swizzle_mode(addrlib, info, surf, &AddrSurfInfoIn, false,
+                                             config->tiling_opt_mode,
                                              &AddrSurfInfoIn.swizzleMode);
          if (r)
             return r;
@@ -3765,6 +3836,13 @@ static int gfx9_compute_surface(struct ac_addrlib *addrlib, const struct radeon_
    return 0;
 }
 
+static bool gfx12_validate_swizzle_size(uint64_t candidate_size,
+                                        uint64_t reference_size,
+                                        float max_overalloc)
+{
+   return candidate_size / (double)reference_size <= max_overalloc;
+}
+
 static unsigned gfx12_select_swizzle_mode(struct ac_addrlib *addrlib,
                                           const struct radeon_info *info,
                                           const struct ac_surf_config *config,
@@ -3808,6 +3886,8 @@ static unsigned gfx12_select_swizzle_mode(struct ac_addrlib *addrlib,
       get_out.validModes.swLinear = 0;
 
    assert(get_out.validModes.value);
+
+   enum radeon_tiling_opt_mode mode = config->tiling_opt_mode;
 
    unsigned log_bpp = util_logbase2(get_in.bpp / 8);
    unsigned log_samples = util_logbase2(in->numSamples);
@@ -3854,19 +3934,23 @@ static unsigned gfx12_select_swizzle_mode(struct ac_addrlib *addrlib,
                                             block3d_size_256K[log_bpp][2]);
 
       float max_3d_overalloc_256K = 1.1;
-      float max_3d_overalloc_64K = 1.2;
-      float max_3d_overalloc_4K = 2;
+      float max_3d_overalloc_64K = mode == RADEON_TILING_OPT_MODE_MIN_SPACE ? 1.0 :
+                                    mode == RADEON_TILING_OPT_MODE_MAX_PERF ? 10.0 : 1.2;
+      float max_3d_overalloc_4K = mode == RADEON_TILING_OPT_MODE_MIN_SPACE ? 1.0 :
+                                   mode == RADEON_TILING_OPT_MODE_MAX_PERF ? 10.0 : 2.0;
 
       if (get_out.validModes.sw3d256kB &&
-          (size_256K / (double)ideal_size <= max_3d_overalloc_256K || !get_out.validModes.sw3d64kB))
+          (gfx12_validate_swizzle_size(size_256K, ideal_size, max_3d_overalloc_256K) ||
+           !get_out.validModes.sw3d64kB))
          return ADDR3_256KB_3D;
 
       if (get_out.validModes.sw3d64kB &&
-          (size_64K / (double)ideal_size <= max_3d_overalloc_64K || !get_out.validModes.sw3d4kB))
+          (gfx12_validate_swizzle_size(size_64K, ideal_size, max_3d_overalloc_64K) ||
+           !get_out.validModes.sw3d4kB))
          return ADDR3_64KB_3D;
 
       if (get_out.validModes.sw3d4kB &&
-          (size_4K / (double)ideal_size <= max_3d_overalloc_4K ||
+          (gfx12_validate_swizzle_size(size_4K, ideal_size, max_3d_overalloc_4K) ||
            /* If the image is thick, prefer thick tiling. */
            in->numSlices >= block3d_size_4K[log_bpp][2] * 3))
          return ADDR3_4KB_3D;
@@ -3990,27 +4074,31 @@ static unsigned gfx12_select_swizzle_mode(struct ac_addrlib *addrlib,
                                          block_size_256K[log_samples][log_bpp][1], 1);
 
    float max_2d_overalloc_256K = 1.1;  /* relative to ideal */
-   float max_2d_overalloc_64K = 1.3;   /* relative to ideal */
-   float max_2d_overalloc_4K = 2;      /* relative to ideal */
-   float max_2d_overalloc_256B = 3;    /* relative to LINEAR */
+   float max_2d_overalloc_64K = mode == RADEON_TILING_OPT_MODE_MIN_SPACE ? 1.0 :
+                                 mode == RADEON_TILING_OPT_MODE_MAX_PERF ? 10.0 : 1.3; /* relative to ideal */
+   float max_2d_overalloc_4K = mode == RADEON_TILING_OPT_MODE_MIN_SPACE ? 1.0 :
+                                mode == RADEON_TILING_OPT_MODE_MAX_PERF ? 10.0 : 2.0; /* relative to ideal */
+   float max_2d_overalloc_256B = 3.0; /* relative to LINEAR */
 
    if (get_out.validModes.sw2d256kB &&
-       (size_256K / (double)ideal_size <= max_2d_overalloc_256K || !get_out.validModes.sw2d64kB))
+       (gfx12_validate_swizzle_size(size_256K, ideal_size, max_2d_overalloc_256K) ||
+        !get_out.validModes.sw2d64kB))
       return ADDR3_256KB_2D;
 
    if (get_out.validModes.sw2d64kB &&
-       (size_64K / (double)ideal_size <= max_2d_overalloc_64K || !get_out.validModes.sw2d4kB))
+       (gfx12_validate_swizzle_size(size_64K, ideal_size, max_2d_overalloc_64K) ||
+        !get_out.validModes.sw2d4kB))
       return ADDR3_64KB_2D;
 
    if (get_out.validModes.sw2d4kB &&
-       (size_4K / (double)ideal_size <= max_2d_overalloc_4K ||
+       (gfx12_validate_swizzle_size(size_4K, ideal_size, max_2d_overalloc_4K) ||
         (!get_out.validModes.sw2d256B && !get_out.validModes.swLinear)))
       return ADDR3_4KB_2D;
 
    assert(get_out.validModes.sw2d256B || get_out.validModes.swLinear);
 
    if (get_out.validModes.sw2d256B && get_out.validModes.swLinear)
-      return size_256B / (double)size_LINEAR <= max_2d_overalloc_256B ? ADDR3_256B_2D : ADDR3_LINEAR;
+      return gfx12_validate_swizzle_size(size_256B, size_LINEAR, max_2d_overalloc_256B) ? ADDR3_256B_2D : ADDR3_LINEAR;
    else if (get_out.validModes.sw2d256B)
       return ADDR3_256B_2D;
    else
@@ -4123,7 +4211,8 @@ static bool gfx12_compute_miptree(struct ac_addrlib *addrlib, const struct radeo
       surf->u.gfx9.zs.stencil_swizzle_mode = in->swizzleMode;
       surf->u.gfx9.zs.stencil_offset = align(surf->surf_size, out.baseAlign);
       surf->surf_alignment_log2 = MAX2(surf->surf_alignment_log2, util_logbase2(out.baseAlign));
-      surf->surf_size = surf->u.gfx9.zs.stencil_offset + out.surfSize;
+      surf->stencil_surf_size = out.surfSize;
+      surf->total_size = surf->u.gfx9.zs.stencil_offset + out.surfSize;
 
       assert(in->swizzleMode >= ADDR3_256B_2D && in->swizzleMode <= ADDR3_256KB_2D);
       surf->stencil_block256B_extent.width = gfx9_gfx12_block_size_256B_2D[log_samples][0].width;
@@ -4136,6 +4225,7 @@ static bool gfx12_compute_miptree(struct ac_addrlib *addrlib, const struct radeo
    surf->u.gfx9.surf_pitch = out.pitch;
    surf->u.gfx9.surf_height = out.height;
    surf->surf_size = out.surfSize;
+   surf->total_size = out.surfSize;
    surf->surf_alignment_log2 = util_logbase2(out.baseAlign);
 
    if (surf->flags & RADEON_SURF_PRT) {
@@ -4166,6 +4256,7 @@ static bool gfx12_compute_miptree(struct ac_addrlib *addrlib, const struct radeo
          MAX2(surf->u.gfx9.surf_slice_size,
               (uint64_t)surf->u.gfx9.surf_pitch * out.height * surf->bpe * surf->blk_w);
       surf->surf_size = surf->u.gfx9.surf_slice_size * in->numSlices;
+      surf->total_size = surf->surf_size;
 
       int alignment = linear_byte_alignment / surf->bpe;
       for (unsigned i = 0; i < in->numMipLevels; i++) {
@@ -4330,6 +4421,7 @@ static bool gfx12_compute_surface(struct ac_addrlib *addrlib, const struct radeo
    surf->is_displayable = !(surf->flags & RADEON_SURF_Z_OR_SBUFFER) &&
                           surf->u.gfx9.resource_type != RADEON_RESOURCE_3D &&
                           (info->gfx_level >= GFX12 || !surf->u.gfx9.gfx12_enable_dcc);
+   surf->total_size = 0;
 
    if (surf->flags & RADEON_SURF_Z_OR_SBUFFER) {
       surf->u.gfx9.zs.hiz.offset = 0;
@@ -4572,7 +4664,6 @@ int ac_compute_surface(struct ac_addrlib *addrlib, const struct radeon_info *inf
          return ADDR_ERROR;
 
       /* Determine the memory layout of multiple allocations in one buffer. */
-      surf->total_size = surf->surf_size;
       surf->alignment_log2 = surf->surf_alignment_log2;
 
       if (surf->flags & RADEON_SURF_Z_OR_SBUFFER) {
@@ -4598,7 +4689,6 @@ int ac_compute_surface(struct ac_addrlib *addrlib, const struct radeon_info *inf
       return r;
 
    /* Determine the memory layout of multiple allocations in one buffer. */
-   surf->total_size = surf->surf_size;
    surf->alignment_log2 = surf->surf_alignment_log2;
 
    if (surf->fmask_size) {
@@ -5633,11 +5723,11 @@ void ac_surface_print_info(FILE *out, const struct radeon_info *info,
       fprintf(out,
               "    Surf: size=%" PRIu64 ", slice_size=%" PRIu64 ", "
               "alignment=%u, swmode=%u, tile_swizzle=%u, epitch=%u, pitch=%u, blk_w=%u, "
-              "blk_h=%u, bpe=%u, flags=0x%"PRIx64"\n",
+              "blk_h=%u, bpe=%u, flags=0x%"PRIx64", total_size=%" PRIu64 "\n",
               surf->surf_size, surf->u.gfx9.surf_slice_size,
               1 << surf->surf_alignment_log2, surf->u.gfx9.swizzle_mode, surf->tile_swizzle,
               surf->u.gfx9.epitch, surf->u.gfx9.surf_pitch,
-              surf->blk_w, surf->blk_h, surf->bpe, surf->flags);
+              surf->blk_w, surf->blk_h, surf->bpe, surf->flags, surf->total_size);
 
       if (surf->modifier != DRM_FORMAT_MOD_INVALID) {
          char *name = drmGetFormatModifierName(surf->modifier);
@@ -5675,7 +5765,8 @@ void ac_surface_print_info(FILE *out, const struct radeon_info *info,
 
       if (surf->has_stencil)
          fprintf(out,
-                 "    Stencil: offset=%" PRIu64 ", swmode=%u, epitch=%u\n",
+                 "    Stencil: size=%" PRIu64 ", offset=%" PRIu64 ", swmode=%u, epitch=%u\n",
+                 surf->stencil_surf_size,
                  surf->u.gfx9.zs.stencil_offset,
                  surf->u.gfx9.zs.stencil_swizzle_mode,
                  surf->u.gfx9.zs.stencil_epitch);
@@ -5691,9 +5782,9 @@ void ac_surface_print_info(FILE *out, const struct radeon_info *info,
    } else {
       fprintf(out,
               "    Surf: size=%" PRIu64 ", alignment=%u, blk_w=%u, blk_h=%u, "
-              "bpe=%u, flags=0x%"PRIx64"\n",
+              "bpe=%u, flags=0x%"PRIx64", total_size=%" PRIu64 "\n",
               surf->surf_size, 1 << surf->surf_alignment_log2, surf->blk_w,
-              surf->blk_h, surf->bpe, surf->flags);
+              surf->blk_h, surf->bpe, surf->flags, surf->total_size);
 
       fprintf(out,
               "    Layout: size=%" PRIu64 ", alignment=%u, bankw=%u, bankh=%u, "
@@ -5732,8 +5823,8 @@ void ac_surface_print_info(FILE *out, const struct radeon_info *info,
                  surf->meta_offset, surf->meta_size, 1 << surf->meta_alignment_log2);
 
       if (surf->has_stencil)
-         fprintf(out, "    StencilLayout: tilesplit=%u\n",
-                 surf->u.legacy.stencil_tile_split);
+         fprintf(out, "    Stencil: size=%" PRIu64 ", tilesplit=%u\n",
+                 surf->stencil_surf_size, surf->u.legacy.stencil_tile_split);
    }
 }
 

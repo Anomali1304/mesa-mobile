@@ -68,7 +68,7 @@ brw_assign_regs_trivial(brw_shader &s)
    }
 
    if (devinfo->ver >= 30 && intel_threads_per_eu_set != (uint32_t)-1 &&
-       (intel_threads_per_eu_srchash == BRW_SRCHASH_EMPTY ||
+       (intel_threads_per_eu_srchash == INTEL_SRCHASH_EMPTY ||
         intel_threads_per_eu_srchash == s.info.source_hash))
       s.info.grf_used = MAX2(s.info.grf_used,
                              ROUND_DOWN_TO(1024 / intel_threads_per_eu_set, 32));
@@ -293,7 +293,7 @@ public:
       debug_limit_registers =
          (intel_threads_per_eu_min != (uint32_t)-1 ||
           intel_threads_per_eu_set != (uint32_t)-1) &&
-         (intel_threads_per_eu_srchash == BRW_SRCHASH_EMPTY ||
+         (intel_threads_per_eu_srchash == INTEL_SRCHASH_EMPTY ||
           intel_threads_per_eu_srchash == fs->info.source_hash);
       if (unlikely(debug_limit_registers)) {
          if (intel_threads_per_eu_set != (uint32_t)-1) {
@@ -570,6 +570,7 @@ brw_inst_has_source_and_destination_hazard(const struct intel_device_info *devin
       return inst->exec_size > 8 * reg_unit(devinfo) ||
              (brw_type_size_bytes(inst->src[src].type) > 4 && !devinfo->has_64bit_int);
    case SHADER_OPCODE_SHUFFLE:
+   case SHADER_OPCODE_MOV_INDIRECT:
       /* This instruction returns an arbitrary channel from the source and
        * gets split into smaller instructions in the generator.  It's possible
        * that one of the instructions will read from a channel corresponding
@@ -1548,6 +1549,19 @@ brw_reg_alloc::spill_reg(unsigned spill_reg)
     */
    int ip = 0;
    foreach_block_and_inst (block, brw_inst, inst, fs->cfg) {
+      /* Instructions that don't access the spilled VGRF need no fills or
+       * spills.
+       */
+      bool uses_reg = inst->dst.file == VGRF && inst->dst.nr == spill_reg;
+      for (unsigned i = 0; i < inst->sources && !uses_reg; i++)
+         uses_reg = inst->src[i].file == VGRF && inst->src[i].nr == spill_reg;
+
+      if (!uses_reg) {
+         if (!_mesa_set_search(spill_insts, inst))
+            ip++;
+         continue;
+      }
+
       const brw_builder ibld = brw_builder(inst);
       brw_exec_node *before = inst->prev;
       brw_exec_node *after = inst->next;

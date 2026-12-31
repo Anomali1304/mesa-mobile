@@ -363,8 +363,6 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
                            uint32_t groupCountY,
                            uint32_t groupCountZ)
 {
-   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
-
    uint32_t group_count[3] = { groupCountX, groupCountY, groupCountZ };
 
    uint64_t qmd_addr;
@@ -378,8 +376,8 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
    }
 
    if (shader != NULL) {
-      nvk_device_ensure_slm(dev, shader->info.slm_size,
-                                 shader->info.crs_size);
+      uint32_t size = nak_shader_info_slm_bytes_per_warp(&shader->info);
+      cmd->max_slm_per_warp_size = MAX2(cmd->max_slm_per_warp_size, size);
    }
 
    struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);

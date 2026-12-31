@@ -17,6 +17,7 @@
 #include "util/set.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
+#include "util/u_worklist.h"
 
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
@@ -358,16 +359,11 @@ mir_remove_instruction(struct midgard_instruction *ins)
 #define mir_next_op(ins) \
    list_first_entry(&((ins)->link), midgard_instruction, link)
 
-static inline midgard_block *
-mir_exit_block(struct list_head *blocks)
-{
-   midgard_block *last = list_last_entry(blocks, midgard_block, link);
-   assert(!last->successors[0] && !last->successors[1]);
-   return last;
-}
-
 #define mir_foreach_block(ctx, v)                                              \
    list_for_each_entry(midgard_block, v, &ctx->blocks, link)
+
+#define mir_foreach_block_rev(ctx, v)                                          \
+   list_for_each_entry_rev(midgard_block, v, &ctx->blocks, link)
 
 #define mir_foreach_block_from(ctx, from, v)                                   \
    list_for_each_entry_from(midgard_block, v, from, &ctx->blocks, link)
@@ -724,5 +720,15 @@ bool midgard_opt_varying_projection(compiler_context *ctx,
 bool midgard_opt_dead_code_eliminate(compiler_context *ctx);
 bool midgard_opt_dead_move_eliminate(compiler_context *ctx,
                                      midgard_block *block);
+
+/* Worklist helpers */
+
+#define mir_worklist_init(ctx, w)        u_worklist_init(w, ctx->block_source_count, ctx)
+#define mir_worklist_push_head(w, block) u_worklist_push_head(w, block, name)
+#define mir_worklist_push_tail(w, block) u_worklist_push_tail(w, block, name)
+#define mir_worklist_peek_head(w)        u_worklist_peek_head(w, midgard_block, name)
+#define mir_worklist_pop_head(w)         u_worklist_pop_head(w, midgard_block, name)
+#define mir_worklist_peek_tail(w)        u_worklist_peek_tail(w, midgard_block, name)
+#define mir_worklist_pop_tail(w)         u_worklist_pop_tail(w, midgard_block, name)
 
 #endif

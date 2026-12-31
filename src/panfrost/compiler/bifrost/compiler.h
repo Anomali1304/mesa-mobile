@@ -619,6 +619,11 @@ typedef struct {
     * useless double fills */
    bool no_spill;
 
+   /* Valhall-only: the destination is one half of a register, and the other
+    * half holds a value that is still needed. Such a write does not end the
+    * live range of the register, see bi_merge_halves(). */
+   bool keep_half;
+
    /* Tags the gl_PointSize memory write, this is used if we want to
     * create a variant without psiz writes */
    bool is_psiz_write;
@@ -709,6 +714,11 @@ typedef struct {
       struct {
          enum bi_result_type result_type; /* FCMP, ICMP */
          enum bi_cmpf cmpf;               /* CSEL, FCMP, ICMP, BRANCH */
+      };
+
+      struct {
+         enum bi_sub_a sub_a; /* MMUL.v2f16 */
+         enum bi_sub_b sub_b; /* MMUL.v2f16 */
       };
 
       struct {
@@ -1108,6 +1118,8 @@ struct bi_shader_info {
    struct pan_stats stats;
    unsigned tls_size;
    unsigned work_reg_count;
+   unsigned register_demand;
+   bool gave_up;
    bool has_ld_gclk_instr;
 };
 
@@ -1289,6 +1301,10 @@ typedef struct {
    bi_block *break_block;
    bi_block *continue_block;
    bi_block **indexed_nir_blocks;
+
+   /* One more than the index of the FAU word whose upper half is still free
+    * for a constant, 0 for none (Valhall) */
+   unsigned fau_open_half;
 
    /* During NIR->BIR, the coverage bitmap. If this is NULL, the default
     * coverage bitmap should be source from preloaded register r60. This is
@@ -1680,6 +1696,10 @@ void bi_lower_mkvec_swz(bi_context *ctx);
 
 void bi_iterator_schedule(bi_context *ctx);
 void bi_pressure_schedule(bi_context *ctx);
+bool bi_pack_halves(bi_context *ctx);
+void bi_narrow_lane_reads(bi_context *ctx);
+bool bi_merge_halves(bi_context *ctx, unsigned first_reg);
+void bi_share_constants(bi_context *ctx);
 void bi_schedule(bi_context *ctx);
 bool bi_can_fma(bi_instr *ins);
 bool bi_can_add(bi_instr *ins);

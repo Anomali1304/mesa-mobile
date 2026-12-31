@@ -376,10 +376,12 @@ genX(emit_so_memcpy_fini)(struct anv_memcpy_state *state,
       /* Add the flagged instructions as emitted */
       BITSET_OR(hw_state->emitted, hw_state->emitted, hw_state->emit_dirty);
 
-      state->cmd_buffer->state.gfx.dirty |=
-         ~(ANV_CMD_DIRTY_ALL_SHADERS(state->device) |
-           ANV_CMD_DIRTY_INDEX_BUFFER |
-           ANV_CMD_DIRTY_INDEX_TYPE);
+      anv_cmd_buffer_dirty_gfx(state->cmd_buffer,
+                               ~(ANV_CMD_DIRTY_ALL_SHADERS(state->device) |
+                                 ANV_CMD_DIRTY_INDEX_BUFFER |
+                                 ANV_CMD_DIRTY_INDEX_TYPE |
+                                 ANV_CMD_DIRTY_INDIRECT_DATA_STRIDE),
+                               "gpu memcpy");
 
       memcpy(&state->cmd_buffer->state.gfx.urb_cfg, &state->urb_cfg,
              sizeof(struct intel_urb_config));
@@ -411,7 +413,8 @@ genX(emit_so_memcpy)(struct anv_memcpy_state *state,
                      uint32_t size)
 {
    if (GFX_VER == 9 &&
-       anv_gfx8_9_vb_cache_range_needs_workaround(&state->vb_bound,
+       anv_gfx8_9_vb_cache_range_needs_workaround(state->device->info,
+                                                  &state->vb_bound,
                                                   &state->vb_dirty,
                                                   src, size)) {
       genX(batch_emit_pipe_control)(state->batch, state->device->info, _3D,

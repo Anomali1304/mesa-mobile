@@ -372,14 +372,12 @@ index("nir_cmat_signed", "cmat_signed_mask")
 index("nir_op", "alu_op")
 index("unsigned", "neg_lo_amd")
 index("unsigned", "neg_hi_amd")
+index("unsigned", "submat_a")
+index("unsigned", "submat_b")
 
 # For Intel DPAS instrinsic.
 index("unsigned", "systolic_depth")
 index("unsigned", "repeat_count")
-
-# For Intel convert_cmat_intel intrinsic.
-index("struct glsl_cmat_description", "dst_cmat_desc", size = 2)
-index("struct glsl_cmat_description", "src_cmat_desc", size = 2)
 
 # For an AGX tilebuffer intrinsics, whether the coordinates are implicit or
 # explicit. Implicit coordinates are used in fragment shaders, explicit
@@ -971,6 +969,12 @@ intrinsic("load_vulkan_descriptor", src_comp=[-1], dest_comp=0,
 # has the low 32 address bits, component Y has the high 32 address bits, and component Z
 # has the data parameter.
 #
+# The _etna variants take a 32-bit base address and a 32-bit byte offset.
+# atomic_swap_etna takes the data in X and the compare value in Y of one
+# vec2, and returns the old value in X of a vec4. With a vec4 result the
+# destination always starts at X. HALTI5 cores pick the two source lanes by
+# the lanes of the destination.
+#
 # Note on vector atomics:
 # These work per component, not on the whole vector at once. Each component
 # is atomic by itself. This means other threads might see some components
@@ -985,7 +989,9 @@ intrinsic("global_atomic_2x32",  src_comp=[2, 0], dest_comp=0, indices=[ACCESS, 
 intrinsic("global_atomic_amd",  src_comp=[1, 1, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
 intrinsic("global_atomic_agx",  src_comp=[1, 1, 0], dest_comp=0, indices=[ACCESS, ATOMIC_OP, SIGN_EXTEND])
 intrinsic("global_atomic_nv",  src_comp=[1, 1, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
+intrinsic("global_atomic_pan",  src_comp=[1, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
 intrinsic("global_atomic_pco",  src_comp=[3], dest_comp=0, indices=[ACCESS, ATOMIC_OP], bit_sizes=[32])
+intrinsic("atomic_etna",  src_comp=[1, 1, 1], dest_comp=1, indices=[ACCESS, ATOMIC_OP], bit_sizes=[32])
 
 intrinsic("deref_atomic_swap",  src_comp=[-1, 0, 0], dest_comp=0, indices=[ACCESS, ATOMIC_OP])
 intrinsic("ssbo_atomic_swap",  src_comp=[-1, 1, 0, 0], dest_comp=0, indices=[ACCESS, ATOMIC_OP, OFFSET_SHIFT])
@@ -997,7 +1003,9 @@ intrinsic("global_atomic_swap_2x32",  src_comp=[2, 0, 0], dest_comp=0, indices=[
 intrinsic("global_atomic_swap_amd",  src_comp=[1, 1, 0, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
 intrinsic("global_atomic_swap_agx",  src_comp=[1, 0, 0, 1], dest_comp=0, indices=[ACCESS, ATOMIC_OP, SIGN_EXTEND])
 intrinsic("global_atomic_swap_nv",  src_comp=[1, 0, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
+intrinsic("global_atomic_swap_pan",  src_comp=[1, 0, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
 intrinsic("global_atomic_swap_pco",  src_comp=[4], dest_comp=0, indices=[ACCESS, ATOMIC_OP], bit_sizes=[32])
+intrinsic("atomic_swap_etna",  src_comp=[1, 1, 2], dest_comp=4, indices=[ACCESS, ATOMIC_OP], bit_sizes=[32])
 
 def system_value(name, dest_comp, indices=[], bit_sizes=[32], can_reorder=True):
     flags = [CAN_ELIMINATE, CAN_REORDER] if can_reorder else [CAN_ELIMINATE]
@@ -1461,6 +1469,8 @@ store("task_payload", [1], [BASE, ACCESS, WRITE_MASK, ALIGN_MUL, ALIGN_OFFSET])
 store("global", [1], [WRITE_MASK, ACCESS, ALIGN_MUL, ALIGN_OFFSET])
 # src[] = { value, address }.
 store("global_2x32", [2], [WRITE_MASK, ACCESS, ALIGN_MUL, ALIGN_OFFSET])
+# src[] = { value, base_address, offset, bound }.
+store("global_bounded", [1, 1, 1], [WRITE_MASK, ACCESS, ALIGN_MUL, ALIGN_OFFSET])
 # src[] = { base_address, offset }.
 store("global_offset", [1, 1], [BASE, WRITE_MASK, ACCESS, ALIGN_MUL, ALIGN_OFFSET, OFFSET_SHIFT])
 # src[] = { value, offset }.
@@ -1686,12 +1696,26 @@ store("shared_ir3", [1], [BASE, ALIGN_MUL, ALIGN_OFFSET])
 # src[] = { offset }.
 load("shared_ir3", [1], [BASE, ALIGN_MUL, ALIGN_OFFSET], [CAN_ELIMINATE])
 
-# Etnaviv-specific load/glboal intrinsics. They take a 32-bit base address and
-# a 32-bit offset, which doesn't need to be an immediate.
-# src[] = { value, address, 32-bit offset }.
-store("global_etna", [1, 1], [WRITE_MASK, ACCESS, ALIGN_MUL, ALIGN_OFFSET])
-# src[] = { address, 32-bit offset }.
-load("global_etna", [1, 1], [ACCESS, ALIGN_MUL, ALIGN_OFFSET], [CAN_ELIMINATE])
+# Etnaviv-specific load/store of global memory.
+#
+# The accessed address is address + (offset << OFFSET_SHIFT).
+#
+# load_constant_etna reads read-only memory.
+#
+# src[] = { address, offset }.
+#
+# DEST_TYPE is the type and size of the memory access. With float|16 the
+# memory unit converts f16 to f32, so the load reads 16 bits from memory
+# and writes a 32-bit f32 to the destination.
+load("etna",          [1, 1], [ACCESS, OFFSET_SHIFT, DEST_TYPE], [CAN_ELIMINATE])
+load("constant_etna", [1, 1], [ACCESS, OFFSET_SHIFT, DEST_TYPE], [CAN_ELIMINATE, CAN_REORDER])
+# src[] = { value, address, offset }.
+#
+# SRC_TYPE is the type and size of the memory access. With float|16 the
+# memory unit converts f32 to f16, so the store reads a 32-bit f32 value
+# and writes 16 bits to memory. ROUNDING_MODE=rtz makes this conversion
+# round toward zero.
+store("etna",        [1, 1], [ACCESS, OFFSET_SHIFT, SRC_TYPE, ROUNDING_MODE])
 
 # IR3-specific bindless handle specifier. Similar to vulkan_resource_index, but
 # without the binding because the hardware expects a single flattened index
@@ -1805,8 +1829,12 @@ system_value("raw_vertex_offset", 1)
 # source is one 32-bit register per lane: src0 = A, src1 = B, src2 = C,
 # result = A * B + C. src_type is the multiplicand (A/B) type and selects the
 # MMUL variant: float32 -> f32, float16 -> v2f16, int8 -> v4s8, uint8 -> v4u8.
+# An fp16 source register holds a 4x8 matrix with two adjacent columns per
+# lane, and submat_a/submat_b select which 4x4 column half of A and B the
+# multiply reads: 0 = columns 0-3, 1 = columns 4-7. Other variants read the
+# whole register and ignore the selectors.
 intrinsic("cmat_muladd_pan", src_comp=[1, 1, 1], dest_comp=1, bit_sizes=[32],
-          indices=[SRC_TYPE], flags=SUBGROUP_FLAGS)
+          indices=[SRC_TYPE, SUBMAT_A, SUBMAT_B], flags=SUBGROUP_FLAGS)
 
 # Intrinsics used by the Midgard/Bifrost blend pipeline. These are defined
 # within a blend shader to read/write the raw value from the tile buffer,
@@ -1894,19 +1922,19 @@ store("tile_pan", [1, 1, 1], indices=[ACCESS, SRC_TYPE, IO_SEMANTICS])
 
 # Load converted memory given an address and a conversion descriptor
 # src[] = { address, conversion }
-load("global_cvt_pan", [1, 1], indices=[DEST_TYPE, ACCESS], flags=[CAN_ELIMINATE])
+load("global_cvt_pan", [1, 1], indices=[BASE, DEST_TYPE, ACCESS], flags=[CAN_ELIMINATE])
 
 # Store a value to memory with conversion given an address and a conversion
 # descriptor.  The hardware also supports AUTO32, meaning a global store without
 # any conversion for 32-bit values, this behaviour can be enabled by setting
 # SRC_TYPE = `32` (using nir_type_invalid instead of real types).
 # src[] = { value, address, conversion }
-store("global_cvt_pan", [1, 1], indices=[SRC_TYPE, ACCESS])
+store("global_cvt_pan", [1, 1], indices=[BASE, SRC_TYPE, ACCESS])
 
 # Same exact opcode as store_global, but used to tag a gl_PointSize write.
 # This is needed to later mask out the write in the backend.
 # src[] = { value, address }
-store("global_psiz_pan", [1], indices=[WRITE_MASK, ACCESS])
+store("global_psiz_pan", [1], indices=[BASE, WRITE_MASK, ACCESS])
 
 # Base index of the output buffer passed into the IDVS on Valhall.
 system_value("idvs_output_buf_index_pan", 1, bit_sizes=[32])
@@ -1981,6 +2009,29 @@ intrinsic("blend_pan", [1, 1, 4], indices=[IO_SEMANTICS, SRC_TYPE])
 intrinsic("blend2_pan", [1, 1, 4, 4],
           indices=[IO_SEMANTICS, SRC_TYPE, DEST_TYPE])
 barrier("blend_return_pan")
+
+# src[] = { address }.
+load("global_pan", [1], [BASE, ACCESS], [CAN_ELIMINATE])
+# src[] = { value, address }.
+store("global_pan", [1], [BASE, ACCESS])
+
+# Cross Lane PERmute intrinsics.
+# This is used to lower subgroup ops in a more efficient way on Mali.
+# src[] = { value, lane, inactive_default }
+#  lane must be invariant across the whole warp even if CLUSTER_SIZE is a subset of the subgroup
+#  inactive_default must be constant, and only certain values are accepted (see ClperInactiveResult
+#  for more details).
+# Each variant does something different to calculate the lane to retrieve the value from:
+#  clper (v6+): lane = lane_src
+#  clper_xor (v7+): lane = XOR(cur_lane, lane_src)
+#  clper_accum (v7+): lane = AND(XOR(cur_lane, lane_src), lane - 1)
+#  clper_shift (v7+): lane = ADD(cur_lane, lane_src)
+#  clper_rotate (v9+): lane = MOD(ADD(cur_lane, lane_src), CLUSTER_SIZE)
+intrinsic("clper_pan", src_comp=[0, 1, 0], dest_comp=0, indices=[CLUSTER_SIZE], flags=SUBGROUP_FLAGS)
+intrinsic("clper_xor_pan", src_comp=[0, 1, 0], dest_comp=0, indices=[CLUSTER_SIZE], flags=SUBGROUP_FLAGS)
+intrinsic("clper_accum_pan", src_comp=[0, 1, 0], dest_comp=0, indices=[CLUSTER_SIZE], flags=SUBGROUP_FLAGS)
+intrinsic("clper_shift_pan", src_comp=[0, 1, 0], dest_comp=0, indices=[CLUSTER_SIZE], flags=SUBGROUP_FLAGS)
+intrinsic("clper_rotate_pan", src_comp=[0, 1, 0], dest_comp=0, indices=[CLUSTER_SIZE], flags=SUBGROUP_FLAGS)
 
 # System values for SPV_ARM_core_builtins
 system_value("core_count_arm", 1, bit_sizes=[32])
@@ -2492,6 +2543,13 @@ intrinsic("load_fb_layers_v3d", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
 # V3D-specific intrinsic to load W coordinate from the fragment shader payload
 intrinsic("load_fep_w_v3d", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
 
+# V3D-specific intrinsic to load the address of a UBO, which the driver
+# provides in a uniform. The buffer index is the one that load_ubo takes and
+# it must be constant by the time the backend compiles the shader.
+# src[] = { buffer_index }
+intrinsic("load_ubo_address_v3d", src_comp=[1], dest_comp=1, bit_sizes=[32],
+          flags=[CAN_ELIMINATE, CAN_REORDER])
+
 # Active invocation index within the subgroup.
 # Equivalent to popcount(ballot(true) & ((1 << subgroup_invocation) - 1))
 intrinsic("load_active_subgroup_invocation_agx", dest_comp=1, flags=[CAN_ELIMINATE])
@@ -2824,8 +2882,10 @@ intrinsic("load_reloc_const_intel", dest_comp=1, bit_sizes=[32],
 intrinsic("store_render_target_intel", [1, 4, 4, 1, 1, 1, 1], indices=[TARGET], bit_sizes=[64, 32, 32, 32, 32, 32, 32])
 
 # Shuffle with an offset in bytes instead of a lane index.
+# With a multi-component payload, the offset assumes components are laid out
+# sequentially across the subgroup.
 # src[] = { payload, lane offset in bytes }
-intrinsic("shuffle_intel", src_comp=[1, 1], dest_comp=0, bit_sizes=src0, flags=SUBGROUP_FLAGS)
+intrinsic("shuffle_intel", src_comp=[-1, 1], dest_comp=1, bit_sizes=src0, flags=SUBGROUP_FLAGS)
 
 # NIR has vec16 but not vec32. Therefore, Jay's subgroup lowering uses opaque
 # convergent "handles" representing a convergent SIMD-width vector (vec32 for
@@ -2845,6 +2905,28 @@ intrinsic("select_active_intel", src_comp=[1], dest_comp=1, bit_sizes=src0,
 # sources for SIMD32) and copies the active channels into a divergent NIR
 # definition. Inactive channels are undefined in the divergent result.
 intrinsic("gather_lanes_intel", src_comp=[0, 0], dest_comp=1, bit_sizes=src0,
+          flags=[CAN_ELIMINATE, CAN_REORDER])
+
+# Given a convergent NIR vector or a handle representing one, return a
+# convergent NIR vector of half the time extracting lanes
+# (base, 2 + base, 4 + base, ...). This corresponds to a move with stride <2>.
+# It could be implemented for other bitsizes in the future.
+intrinsic("deinterleave_intel", src_comp=[-1], dest_comp=0, bit_sizes=[32],
+          flags=[CAN_ELIMINATE, CAN_REORDER], indices=[BASE])
+
+# Given 2 convergent NIR vectors of equal length N, return a convergent vector
+# of length 2N, or a handle if 2N = 32, where even lanes are from the first
+# source and odd lanes are from the second source. This corresponds to two moves
+# with <2> strides on the destination. It is effectively the inverse of
+# deinterleave_intel. It could be implemented for other bitsizes in the future.
+intrinsic("interleave_intel", src_comp=[-1, -1], dest_comp=0,
+          bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
+
+# Given a convergent NIR vector of length N and a subgroup size of S, replicate
+# each element (S / N) times in a row to fill a GPR. This acts like
+# gather_lanes_intel combined with a swizzle like "xxxxyyyyzzzzwwww". This
+# corresponds logically to a move with <1; S/N, 0> region.
+intrinsic("replicate_intel", src_comp=[0], dest_comp=1, bit_sizes=src0,
           flags=[CAN_ELIMINATE, CAN_REORDER])
 
 # Surface index that can be used for bindless or BTI heaps
@@ -3051,9 +3133,27 @@ intrinsic("dpas_intel", dest_comp=0, src_comp=[0, -1, -1],
           indices=[DEST_BASE_TYPE, SRC_BASE_TYPE, SATURATE, SYSTOLIC_DEPTH, REPEAT_COUNT],
           flags=[CAN_ELIMINATE])
 
-intrinsic("convert_cmat_intel", dest_comp=0, src_comp=[-1],
-          indices=[DST_CMAT_DESC, SRC_CMAT_DESC],
-          flags=[CAN_ELIMINATE])
+# Repack component-major subgroup elements between packed 32-bit words
+# and vectors of 8/16-bit elements.  For subgroup size S and packing P,
+# unpacked[c][lane] = packed[(c*S + lane)/P][(c*S + lane)%P].
+# slice_pack_intel packs a P-component vector into one 32-bit dword;
+# slice_unpack_intel performs the inverse mapping.  The API subgroup size must
+# match the dispatch width.  Inactive source lanes are undefined.
+intrinsic("slice_pack_intel", dest_comp=1, src_comp=[0],
+          bit_sizes=[32], flags=SUBGROUP_FLAGS)
+intrinsic("slice_unpack_intel", dest_comp=0, src_comp=[1],
+          bit_sizes=[8, 16], flags=SUBGROUP_FLAGS)
+
+# 16-bit VNNI register relayout for Intel cooperative matrix B slices.
+# src0 and src1 supply the 32-bit source slice components, CLUSTER_SIZE is
+# the B-slice column width, and OFFSET0/OFFSET1 give the source byte offsets
+# within src0/src1.  The API subgroup size must match the dispatch width.
+intrinsic("slice_to_vnni_intel", dest_comp=1, src_comp=[1, 1],
+          bit_sizes=[32], indices=[CLUSTER_SIZE, OFFSET0, OFFSET1],
+          flags=SUBGROUP_FLAGS)
+intrinsic("slice_from_vnni_intel", dest_comp=1, src_comp=[1, 1],
+          bit_sizes=[32], indices=[CLUSTER_SIZE, OFFSET0, OFFSET1],
+          flags=SUBGROUP_FLAGS)
 
 # Counter intrinsic for divergent barrier workaround.
 #
@@ -3219,6 +3319,25 @@ intrinsic("load_point_coord_maybe_flipped", dest_comp=2, bit_sizes=[32], src_com
 intrinsic("load_texture_size_etna", src_comp=[1], dest_comp=3,
           flags=[CAN_ELIMINATE, CAN_REORDER])
 
+# Takes a sampler # and returns the unclamped float border depth.
+intrinsic("load_sampler_border_depth_etna", src_comp=[1], dest_comp=1,
+          flags=[CAN_ELIMINATE, CAN_REORDER])
+
+# Etnaviv image descriptor.
+#
+# Takes an image binding and returns the hardware descriptor as a vec4 of
+# 32-bit values: base address, stride, (height << 16) | width and format.
+# Passes use it as the handle of the bindless image intrinsics without
+# knowing where the descriptors are kept. The etnaviv compute backend
+# replaces it with a load of its own uniforms.
+intrinsic("load_bindless_texture_descriptor_etna", src_comp=[1], dest_comp=4,
+          flags=[CAN_ELIMINATE, CAN_REORDER])
+
+# Load the system value BASE (enum ctn_sv). For values that exist once per
+# image, BINDING selects the image.
+intrinsic("load_sysval_etna", dest_comp=0, src_comp=[], bit_sizes=[32],
+          indices=[BASE, BINDING], flags=[CAN_ELIMINATE, CAN_REORDER])
+
 # Zink specific intrinsics
 
 # src[] = { field }.
@@ -3306,6 +3425,8 @@ system_value("face_ccw_pco", 1, bit_sizes=[32])
 system_value("front_face_op_pco", 1, bit_sizes=[32])
 
 system_value("fs_meta_pco", 1, bit_sizes=[32])
+
+system_value("depth_clamp_range_pco", 2, bit_sizes=[32])
 
 intrinsic("flush_tile_buffer_pco", src_comp=[1, 1], indices=[BASE, RANGE])
 

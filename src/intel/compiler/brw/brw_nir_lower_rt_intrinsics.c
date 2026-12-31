@@ -46,19 +46,20 @@ lower_rt_intrinsics_impl(nir_function_impl *impl,
    struct brw_nir_rt_mem_ray_defs world_ray_in = {};
    struct brw_nir_rt_mem_ray_defs object_ray_in = {};
    struct brw_nir_rt_mem_hit_defs hit_in = {};
+   const bool sector_layout = brw_rt_uses_sector_layout(devinfo, key->use_efficient_64bit);
    switch (stage) {
    case MESA_SHADER_ANY_HIT:
    case MESA_SHADER_CLOSEST_HIT:
    case MESA_SHADER_INTERSECTION:
       brw_nir_rt_load_mem_hit(b, &hit_in,
-                              stage == MESA_SHADER_CLOSEST_HIT, devinfo);
+                              stage == MESA_SHADER_CLOSEST_HIT, devinfo, sector_layout);
       brw_nir_rt_load_mem_ray(b, &object_ray_in,
-                              BRW_RT_BVH_LEVEL_OBJECT, devinfo);
+                              BRW_RT_BVH_LEVEL_OBJECT, devinfo, sector_layout);
       FALLTHROUGH;
 
    case MESA_SHADER_MISS:
       brw_nir_rt_load_mem_ray(b, &world_ray_in,
-                              BRW_RT_BVH_LEVEL_WORLD, devinfo);
+                              BRW_RT_BVH_LEVEL_WORLD, devinfo, sector_layout);
       break;
 
    default:
@@ -247,6 +248,15 @@ lower_rt_intrinsics_impl(nir_function_impl *impl,
              */
             assert(!found_resume);
             sysval = nir_load_btd_local_arg_addr_intel(b);
+            if (key->use_efficient_64bit) {
+               /* R2 holds the address of the KSP64 in the shader record.
+                * Any-hit and intersection records occupy the second QWORD.
+                */
+               const unsigned ksp_offset =
+                  stage == MESA_SHADER_ANY_HIT || stage == MESA_SHADER_INTERSECTION ?
+                  sizeof(uint64_t) : 0;
+               sysval = nir_iadd_imm(b, sysval, BRW_RT_SBT_HANDLE_SIZE - ksp_offset);
+            }
             break;
 
          case nir_intrinsic_load_ray_base_mem_addr_intel:

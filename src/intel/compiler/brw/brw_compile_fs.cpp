@@ -377,7 +377,12 @@ calculate_urb_setup(const struct intel_device_info *devinfo,
    uint32_t per_primitive_stride = 0, first_read_offset = UINT32_MAX;
 
    if (mue_map != NULL) {
-      memcpy(&vue_map, &mue_map->vue_map, sizeof(vue_map));
+      brw_compute_vue_map(devinfo, &vue_map,
+                          mue_map->vue_map.slots_valid |
+                          (inputs_read & BRW_FS_ONLY_VARYING_INPUT_MASK),
+                          key->base.vue_layout,
+                          mue_map->vue_map.num_pos_slots);
+
       memcpy(per_primitive_offsets,
              mue_map->per_primitive_offsets,
              sizeof(mue_map->per_primitive_offsets));
@@ -397,7 +402,11 @@ calculate_urb_setup(const struct intel_device_info *devinfo,
       }
    } else {
       if (prev_stage_vue_map) {
-         memcpy(&vue_map, prev_stage_vue_map, sizeof(vue_map));
+         brw_compute_vue_map(devinfo, &vue_map,
+                             prev_stage_vue_map->slots_valid |
+                             (inputs_read & BRW_FS_ONLY_VARYING_INPUT_MASK),
+                             key->base.vue_layout,
+                             prev_stage_vue_map->num_pos_slots);
       } else {
          brw_compute_vue_map(devinfo, &vue_map, inputs_read,
                              key->base.vue_layout, 1 /* pos_slots */);
@@ -1220,8 +1229,18 @@ limit_fs_dispatch_width(const struct intel_device_info *devinfo,
    return limit;
 }
 
+/* Fragment modes start at bit 0, so the per-stage modes use the
+ * DEBUG_FS_SIMD* bits as they are.
+ */
+static_assert(DEBUG_FS_SIMD8 == 1, "FS SIMD modes must start at bit 0");
+
+#define INTEL_SIMD_FS(x) \
+   (!!(intel_simd_debug_allowed_modes_for_shader(MESA_SHADER_FRAGMENT, \
+          params->simd_override) & DEBUG_FS_SIMD ## x))
 #define INTEL_SIMD_FORCE(x) \
-   ((intel_simd_overridden & (1 << MESA_SHADER_FRAGMENT)) && INTEL_SIMD(FS, x))
+   (intel_simd_debug_forced_for_shader(MESA_SHADER_FRAGMENT, \
+                                       params->simd_override) && \
+    INTEL_SIMD_FS(x))
 
 intel_shader_bin *
 brw_compile_fs(const struct brw_compiler *compiler,
@@ -1382,7 +1401,7 @@ brw_compile_fs(const struct brw_compiler *compiler,
          return NULL;
       }
 
-      if (INTEL_SIMD(FS, 8)) {
+      if (INTEL_SIMD_FS(8)) {
          const brw_performance &perf = v8->performance_analysis.require();
          throughput = MAX2(throughput, perf.throughput);
          has_spilled = v8->spilled_any_registers;
@@ -1397,7 +1416,7 @@ brw_compile_fs(const struct brw_compiler *compiler,
       if (max_polygons >= 2 && !key->coarse_pixel) {
          if (max_polygons >= 4 && max_dispatch_width >= 32 &&
              4 * info.fs.num_varying_inputs <= MAX_VARYING &&
-             INTEL_SIMD(FS, 4X8)) {
+             INTEL_SIMD_FS(4X8)) {
             /* Try a quad-SIMD8 compile */
             brw_shader_params shader_params = base_shader_params;
             shader_params.dispatch_width = 32;
@@ -1417,7 +1436,7 @@ brw_compile_fs(const struct brw_compiler *compiler,
 
          if (!vmulti && max_dispatch_width >= 32 &&
              2 * info.fs.num_varying_inputs <= MAX_VARYING &&
-             INTEL_SIMD(FS, 2X16)) {
+             INTEL_SIMD_FS(2X16)) {
             /* Try a dual-SIMD16 compile */
             brw_shader_params shader_params = base_shader_params;
             shader_params.dispatch_width = 32;
@@ -1438,7 +1457,7 @@ brw_compile_fs(const struct brw_compiler *compiler,
 
          if (!vmulti && max_dispatch_width >= 16 &&
              2 * info.fs.num_varying_inputs <= MAX_VARYING &&
-             INTEL_SIMD(FS, 2X8)) {
+             INTEL_SIMD_FS(2X8)) {
             /* Try a dual-SIMD8 compile */
             brw_shader_params shader_params = base_shader_params;
             shader_params.dispatch_width = 16;
@@ -1458,7 +1477,7 @@ brw_compile_fs(const struct brw_compiler *compiler,
 
       if ((!vmulti || vmulti->dispatch_width < 32) &&
           max_dispatch_width >= 32 &&
-          INTEL_SIMD(FS, 32) &&
+          INTEL_SIMD_FS(32) &&
           !ray_queries) {
          /* Try a SIMD32 compile */
          brw_shader_params shader_params = base_shader_params;
@@ -1478,7 +1497,7 @@ brw_compile_fs(const struct brw_compiler *compiler,
          }
       }
 
-      if (!vmulti && !v32 && INTEL_SIMD(FS, 16)) {
+      if (!vmulti && !v32 && INTEL_SIMD_FS(16)) {
          /* Try a SIMD16 compile */
          brw_shader_params shader_params = base_shader_params;
          shader_params.dispatch_width = 16;
@@ -1501,7 +1520,7 @@ brw_compile_fs(const struct brw_compiler *compiler,
 
       if (min_dispatch_width <= 16 && max_dispatch_width >= 16 &&
           (max_dispatch_width == 16 || INTEL_SIMD_FORCE(16) ||
-           (!has_spilled && !beyond_threshold[1] && INTEL_SIMD(FS, 16)))) {
+           (!has_spilled && !beyond_threshold[1] && INTEL_SIMD_FS(16)))) {
          /* Try a SIMD16 compile */
          brw_shader_params shader_params = base_shader_params;
          shader_params.dispatch_width = 16;
@@ -1529,7 +1548,7 @@ brw_compile_fs(const struct brw_compiler *compiler,
       if (max_dispatch_width == 32 &&
           (INTEL_SIMD_FORCE(32) ||
            (!has_spilled && !beyond_threshold[2] &&
-            !simd16_failed && INTEL_SIMD(FS, 32)))) {
+            !simd16_failed && INTEL_SIMD_FS(32)))) {
          assert(!ray_queries);
 
          /* Try a SIMD32 compile */
@@ -1588,7 +1607,7 @@ brw_compile_fs(const struct brw_compiler *compiler,
 
          if (!vmulti && devinfo->ver >= 20 &&
              max_dispatch_width >= 32 &&
-             (!beyond_threshold[2] || INTEL_SIMD_FORCE(4X8)) &&
+             (!beyond_threshold[2] || INTEL_SIMD_FORCE(2X16)) &&
              2 * info.fs.num_varying_inputs <= MAX_VARYING &&
              INTEL_SIMD_FORCE(2X16)) {
             /* Try a dual-SIMD16 compile */
@@ -1820,10 +1839,14 @@ brw_compute_sbe_per_primitive_urb_read(uint64_t inputs_read,
    /* Not loading any per-primitive data in this case, the push constants
     * should be adjusted though.
     */
-   if (mue_map->wa_18019110168_active) {
+   if (mue_map->wa_18019110168_active || first_read == UINT32_MAX) {
       *out_read_offset = *out_read_length = 0;
    } else {
-      *out_read_offset = DIV_ROUND_UP(first_read, 32);
-      *out_read_length = DIV_ROUND_UP(num_varyings, 2);
+      /* Reads need to be aligned to 32B, so if the first one is unaligned we
+       * need to increase the length by one to cover a 32B aligned area.
+       */
+      const bool first_read_unaligned = first_read % 32 != 0;
+      *out_read_offset = first_read / 32;
+      *out_read_length = DIV_ROUND_UP(num_varyings + first_read_unaligned, 2);
    }
 }

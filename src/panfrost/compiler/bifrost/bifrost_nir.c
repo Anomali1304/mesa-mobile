@@ -167,6 +167,8 @@ bi_vectorize_filter(const nir_instr *instr, const void *data)
    case nir_op_ishl:
    case nir_op_ishr:
    case nir_op_ushr:
+   case nir_op_urol:
+   case nir_op_uror:
    case nir_op_extract_u16:
    case nir_op_extract_i16:
    case nir_op_insert_u16:
@@ -231,6 +233,20 @@ mem_vectorize_cb(unsigned align_mul, unsigned align_offset, unsigned bit_size,
    return bytes <= combined_align;
 }
 
+/* An if on uniforms with more scalar instructions than this stays a branch,
+ * see pan_nir_opt_uniform_ifs.c. PAN_UNIFORM_IF_LIMIT=64 is the old way. */
+static unsigned
+bifrost_uniform_if_limit(void)
+{
+   static int cached = -1;
+   int limit = p_atomic_read_relaxed(&cached);
+   if (limit < 0) {
+      limit = debug_get_num_option("PAN_UNIFORM_IF_LIMIT", 6);
+      p_atomic_set(&cached, limit);
+   }
+   return limit;
+}
+
 /* Each pass is skipped while no other pass has made progress since it last
  * ran without making progress, as it would find nothing to do again. No pass
  * is assumed idempotent, so the result is the same as running every pass on
@@ -277,7 +293,12 @@ bi_optimize_loop(nir_shader *nir, unsigned arch, bool allow_copies)
          .limit = 64,
          .expensive_alu_ok = true,
       };
-      BI_LOOP_PASS(progress, nir_opt_peephole_select, &peephole_select_options);
+      if (arch == 9 && bifrost_uniform_if_limit() < 64)
+         BI_LOOP_PASS(progress, pan_nir_opt_flatten_ifs,
+                      &peephole_select_options, bifrost_uniform_if_limit());
+      else
+         BI_LOOP_PASS(progress, nir_opt_peephole_select,
+                      &peephole_select_options);
       BI_LOOP_PASS(progress, nir_opt_idiv_const, 8);
       BI_LOOP_PASS(progress, nir_opt_algebraic);
       BI_LOOP_PASS(progress, nir_opt_constant_folding);
@@ -307,6 +328,12 @@ bi_optimize_loop(nir_shader *nir, unsigned arch, bool allow_copies)
                          nir_opt_if_avoid_64bit_phis);
 
       BI_LOOP_PASS(progress, nir_opt_phi_to_bool);
+
+      /* Mediump values that are widened at the end of a branch, only to be
+       * narrowed behind it. PAN_NO_PHI_PRECISION=1 leaves them (control). */
+      if (arch == 9 && !bifrost_no_phi_precision())
+         BI_LOOP_PASS(progress, nir_opt_phi_precision);
+
       BI_LOOP_PASS(progress, nir_opt_loop_unroll);
       BI_LOOP_PASS(progress, nir_opt_remove_phis);
       BI_LOOP_PASS(progress, nir_opt_undef);
@@ -405,8 +432,13 @@ bi_optimize_late(nir_shader *nir, unsigned arch,
       NIR_PASS(_, nir, pan_nir_opt_preproc_uniforms, info);
    }
 
-   if (use_kraid)
+   if (use_kraid) {
       NIR_PASS(_, nir, pan_nir_lower_trig);
+      NIR_PASS(_, nir, pan_nir_lower_global_base);
+
+      const nir_opt_offsets_options offset_options = {0};
+      NIR_PASS(_, nir, nir_opt_offsets, &offset_options);
+   }
 
    /* We need to cleanup after each iteration of late algebraic
     * optimizations, since otherwise NIR can produce weird edge cases
@@ -430,6 +462,17 @@ bi_optimize_late(nir_shader *nir, unsigned arch,
       bool compare = false;
       NIR_PASS(compare, nir, bifrost_nir_opt_mediump_compare);
       if (compare) {
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_algebraic_late);
+         NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, nir_opt_cse);
+      }
+   }
+
+   if (arch == 9 && !use_kraid && !bifrost_no_wide_fuse()) {
+      bool fused = false;
+      NIR_PASS(fused, nir, bifrost_nir_opt_mediump_fuse);
+      if (fused) {
          NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_opt_algebraic_late);
          NIR_PASS(_, nir, nir_opt_dce);
@@ -486,8 +529,6 @@ bifrost_preprocess_nir(nir_shader *nir, unsigned arch)
 {
    MESA_TRACE_FUNC();
 
-   NIR_PASS(_, nir, nir_split_var_copies);
-
    /* The DISCARD instruction just flags the thread as discarded, but the
     * actual termination only happens when all threads in the quad are
     * discarded, or when an instruction with a .discard flow is
@@ -513,81 +554,12 @@ bifrost_preprocess_nir(nir_shader *nir, unsigned arch)
 
    bi_optimize_loop(nir, arch, true /* allow_copies */);
 
+   /* PAN_UNIFORM_BRANCH_COST=0 leaves out the pass (control). */
+   const unsigned min_cost = debug_get_num_option("PAN_UNIFORM_BRANCH_COST", 10);
+   if (arch == 9 && nir->info.stage == MESA_SHADER_FRAGMENT && min_cost)
+      NIR_PASS(_, nir, pan_nir_opt_uniform_branches, min_cost);
+
    NIR_PASS(_, nir, nir_lower_var_copies);
-}
-
-static bool
-bi_lower_subgroups(nir_builder *b, nir_intrinsic_instr *intr, void *data)
-{
-   unsigned int arch = *(unsigned *)data;
-
-   b->cursor = nir_before_instr(&intr->instr);
-
-   nir_def *val = NULL;
-   switch (intr->intrinsic) {
-   case nir_intrinsic_vote_any:
-      val = nir_ine_imm(b, nir_ballot(b, 1, 32, intr->src[0].ssa), 0);
-      break;
-
-   case nir_intrinsic_vote_all:
-      val = nir_ieq_imm(b, nir_ballot(b, 1, 32, nir_inot(b, intr->src[0].ssa)), 0);
-      break;
-
-   case nir_intrinsic_load_subgroup_id: {
-      nir_def *local_id = nir_load_local_invocation_id(b);
-      nir_def *local_size = nir_load_workgroup_size(b);
-      /* local_id.x + local_size.x * (local_id.y + local_size.y * local_id.z) */
-      nir_def *flat_local_id =
-         nir_iadd(b,
-            nir_channel(b, local_id, 0),
-            nir_imul(b,
-               nir_channel(b, local_size, 0),
-               nir_iadd(b,
-                  nir_channel(b, local_id, 1),
-                  nir_imul(b,
-                     nir_channel(b, local_size, 1),
-                     nir_channel(b, local_id, 2)))));
-      /*
-       * nir_udiv_imm with a power of two divisor, which pan_subgroup_size is,
-       * will construct a right shift instead of an udiv.
-       */
-      val = nir_udiv_imm(b, flat_local_id, pan_subgroup_size(arch));
-      break;
-   }
-
-   case nir_intrinsic_load_subgroup_size:
-      val = nir_imm_int(b, pan_subgroup_size(arch));
-      break;
-
-   case nir_intrinsic_load_num_subgroups: {
-      unsigned subgroup_size = pan_subgroup_size(arch);
-      nir_def *local_size = nir_load_workgroup_size(b);
-      /* workgroup_size.x * workgroup_size.y * workgroup_size.z */
-      nir_def *workgroup_size =
-         nir_imul(b,
-            nir_imul(b,
-               nir_channel(b, local_size, 0),
-               nir_channel(b, local_size, 1)),
-            nir_channel(b, local_size, 2));
-      /*
-       * DIV_ROUND_UP(workgroup_size, subgroup_size). subgroup_size is a power
-       * of two, so nir_udiv_imm lowers the division to a right shift. Using the
-       * runtime workgroup size (like load_subgroup_id above) keeps this correct
-       * for kernels with a variable local size.
-       */
-      nir_def *num_subgroups =
-         nir_udiv_imm(b, nir_iadd_imm(b, workgroup_size, subgroup_size - 1),
-                      subgroup_size);
-      val = num_subgroups;
-      break;
-   }
-
-   default:
-      return false;
-   }
-
-   nir_def_rewrite_uses(&intr->def, val);
-   return true;
 }
 
 /* Workgroups may be merged if the structure of the workgroup is not software
@@ -964,8 +936,9 @@ bifrost_postprocess_nir(nir_shader *nir,
          nir->info.outputs_written & (BITFIELD_BIT(FRAG_RESULT_DEPTH) |
                                       BITFIELD_BIT(FRAG_RESULT_STENCIL));
       const bool skip_atest = inputs->is_blit && !emit_zs;
-      NIR_PASS(_, nir, pan_nir_lower_fs_outputs, skip_atest, gpu_arch,
-               inputs->model, inputs->fragcolor_nr_cbufs);
+      NIR_PASS(_, nir, pan_nir_lower_fs_outputs, skip_atest,
+               inputs->no_alpha_to_coverage, gpu_arch, inputs->model,
+               inputs->fragcolor_nr_cbufs);
    } else if (nir->info.stage == MESA_SHADER_VERTEX) {
       NIR_PASS(_, nir, nir_lower_viewport_transform);
       NIR_PASS(_, nir, nir_lower_point_size, 1.0, 0.0);
@@ -1130,48 +1103,21 @@ bifrost_postprocess_nir(nir_shader *nir,
    };
    NIR_PASS(_, nir, nir_lower_ssbo, &ssbo_opts);
 
+   /* pan_compile leaves the model to NULL, so use a fake one in that case. */
+   unsigned gpu_prod_id = inputs->model ? inputs->model->gpu_prod_id
+                                        : PAN_PROD_ID(inputs->arch, 0, 0);
+
    /*
     * Lower subgroups ops before lowering int64: nir_lower_int64 doesn't know
     * how to lower imul reductions and scans.
-    *
-    * TODO: we can implement certain operations (notably reductions, scans,
-    * certain shuffles, etc) more efficiently than nir_lower_subgroups. Moreover
-    * we can implement reductions and scans on f16vec2 values without splitting
-    * to scalar first.
     */
-   const nir_lower_subgroups_options lower_subgroup_opts = {
-      .subgroup_size = pan_subgroup_size(gpu_arch),
-      .ballot_bit_size = 32,
-      .ballot_components = 1,
-      .lower_to_scalar = true,
-      .lower_vote_feq = true,
-      .lower_vote_ieq = true,
-      .lower_vote_bool_eq = true,
-      .lower_first_invocation_to_ballot = true,
-      .lower_read_first_invocation = true,
-      .lower_subgroup_masks = true,
-      .lower_relative_shuffle = true,
-      .lower_shuffle = true,
-      .lower_quad = true,
-      .lower_quad_broadcast_dynamic = true,
-      .lower_quad_vote = true,
-      .lower_elect = true,
-      .lower_rotate_to_shuffle = true,
-      .lower_rotate_clustered_to_shuffle = true,
-      .lower_inverse_ballot = true,
-      .lower_reduce = true,
-      .lower_boolean_reduce = true,
-      .lower_boolean_shuffle = true,
-   };
    bool lower_subgroups_progress = false;
-   NIR_PASS(lower_subgroups_progress, nir, nir_lower_subgroups,
-            &lower_subgroup_opts);
+   NIR_PASS(lower_subgroups_progress, nir, pan_nir_lower_subgroups,
+            gpu_prod_id);
+
    /* lower_subgroups creates vars, clean them up before lower_64bit_phis */
    if (lower_subgroups_progress)
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
-
-   NIR_PASS(_, nir, nir_shader_intrinsics_pass, bi_lower_subgroups,
-            nir_metadata_control_flow, (void *) &gpu_arch);
 
    /* Lower constant idiv before we lower 64-bit integers */
    NIR_PASS(_, nir, nir_opt_idiv_const, 8);
@@ -1221,14 +1167,38 @@ lower_buf_image_access(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    nir_def *res_handle = intr->src[0].ssa;
    nir_def *buf_index = nir_channel(b, intr->src[1].ssa, 0);
+
+   /* On pre-Valhall, LEA_ATTR encodes the register format in the conversion
+    * descriptor; the LOAD_CVT and ST_CVT format fields are not encoded.
+    *
+    * Use F16 for 16-bit float operations, while 32-bit operations use
+    * auto32 to avoid clamping.  Due to SPIR-V limitations, the source type
+    * is not fully reliable: it reports uint32 even for write_imagei,
+    * causing a u32 -> s32 -> u32 roundtrip.
+    */
+   nir_alu_type cvt_type = 32; /* auto32 */
+   if (intr->intrinsic == nir_intrinsic_image_store &&
+       intr->src[3].ssa->bit_size == 16) {
+      ASSERTED nir_alu_type T = nir_intrinsic_src_type(intr);
+
+      assert(nir_alu_type_get_base_type(T) == nir_type_float);
+      cvt_type = nir_type_float16;
+   } else if (intr->intrinsic == nir_intrinsic_image_load &&
+              intr->def.bit_size == 16) {
+      ASSERTED nir_alu_type T = nir_intrinsic_dest_type(intr);
+
+      assert(nir_alu_type_get_base_type(T) == nir_type_float);
+      cvt_type = nir_type_float16;
+   }
+
    nir_def *texel_addr, *icd;
    if (*arch >= 9) {
       texel_addr = nir_lea_buf_pan(b, res_handle, buf_index);
-      icd = pan_nir_load_va_buf_cvt(b, res_handle);
+      icd = NULL; /* To be filled depending on intrinsic */
    } else {
       nir_def *attr = nir_lea_attr_pan(b, res_handle, buf_index,
                                        nir_imm_int(b, 0),
-                                       .src_type = 32,
+                                       .src_type = cvt_type,
                                        .desc_set = BI_TABLE_ATTRIBUTE_1);
       texel_addr = nir_channels(b, attr, BITFIELD_MASK(2));
       icd = nir_channel(b, attr, 2);
@@ -1240,24 +1210,23 @@ lower_buf_image_access(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_def_replace(&intr->def, texel_addr);
       break;
    case nir_intrinsic_image_load: {
+      nir_alu_type dest_type = nir_intrinsic_dest_type(intr);
+      if (*arch >= 9)
+         icd = pan_nir_load_va_buf_cvt(b, res_handle, dest_type);
+
       nir_def *loaded_mem = nir_load_global_cvt_pan(
          b, intr->def.num_components, intr->def.bit_size, texel_addr, icd,
-         .dest_type = nir_intrinsic_dest_type(intr));
+         .dest_type = dest_type);
       nir_def_replace(&intr->def, loaded_mem);
       break;
    }
    case nir_intrinsic_image_store: {
-      /* Due to SPIR-V limitations, the source type is not fully reliable: it
-       * reports uint32 even for write_imagei. This causes an incorrect
-       * u32->s32->u32 roundtrip which incurs an unwanted clamping. Use auto32
-       * instead, which will match per the OpenCL spec. Of course this does
-       * not work for 16-bit stores, but those are not available in OpenCL.
-       */
-      ASSERTED nir_alu_type T = nir_intrinsic_src_type(intr);
-      assert(nir_alu_type_get_type_size(T) == 32);
-
+      nir_alu_type src_type = nir_intrinsic_src_type(intr);
+      if (*arch >= 9)
+         icd = pan_nir_load_va_buf_cvt(b, res_handle, src_type);
       nir_def *value = intr->src[3].ssa;
-      nir_store_global_cvt_pan(b, value, texel_addr, icd, .src_type = 32);
+      nir_store_global_cvt_pan(b, value, texel_addr, icd,
+                               .src_type = cvt_type);
       nir_instr_remove(&intr->instr);
       break;
    }
@@ -1639,7 +1608,7 @@ bifrost_make_unified_idvs_shader(nir_shader *nir)
    b->cursor = nir_before_impl(impl);
    nir_def *shader_output = nir_load_shader_output_pan(b);
 
-   nir_block *out_blocks[VA_SHADER_OUTPUT_COUNT] = {NULL};
+   nir_if *out_ifs[VA_SHADER_OUTPUT_COUNT] = {NULL};
 
    for (enum va_shader_output out = 0; out < VA_SHADER_OUTPUT_COUNT; ++out) {
       nir_def *cond =
@@ -1649,7 +1618,7 @@ bifrost_make_unified_idvs_shader(nir_shader *nir)
                                      NULL);
       nir_pop_if(b, NULL);
 
-      out_blocks[out] = nir_if_first_then_block(nif);
+      out_ifs[out] = nif;
    }
 
    /* After messing around with the CFG, reindex blocks. */
@@ -1660,10 +1629,10 @@ bifrost_make_unified_idvs_shader(nir_shader *nir)
     * instruction is in.
     */
    for (enum va_shader_output out = 0; out < VA_SHADER_OUTPUT_COUNT; ++out) {
-      nir_block *out_block = out_blocks[out];
-      assert(out_block);
+      nir_if *out_if = out_ifs[out];
+      assert(out_if);
 
-      nir_foreach_block_in_cf_node_safe(block, &out_block->cf_node) {
+      nir_foreach_block_in_cf_node_safe(block, &out_if->cf_node) {
          nir_foreach_instr_safe(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;

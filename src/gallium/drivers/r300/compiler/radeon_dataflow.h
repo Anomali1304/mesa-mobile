@@ -11,7 +11,6 @@
 
 struct radeon_compiler;
 struct rc_instruction;
-struct rc_swizzle_caps;
 struct rc_src_register;
 struct rc_pair_instruction_arg;
 struct rc_pair_instruction_source;
@@ -92,12 +91,12 @@ void rc_get_readers_sub(struct radeon_compiler *c, struct rc_instruction *writer
  * Compiler passes based on dataflow analysis.
  */
 /*@{*/
-void rc_dataflow_swizzles(struct radeon_compiler *c, void *user);
+void rc_dataflow_swizzles(struct radeon_compiler *c);
 /*@}*/
 
-void rc_optimize(struct radeon_compiler *c, void *user);
-void rc_merge_movs(struct radeon_compiler *c, void *user);
-void rc_inline_literals(struct radeon_compiler *c, void *user);
-int rc_opt_presubtract(struct radeon_compiler *c, struct rc_instruction *inst, void *data);
+void rc_optimize(struct radeon_compiler *c);
+void rc_merge_movs(struct radeon_compiler *c);
+void rc_inline_literals(struct radeon_compiler *c);
+void rc_opt_presubtract(struct radeon_compiler *c);
 
 #endif /* RADEON_DATAFLOW_H */

@@ -52,6 +52,21 @@ struct pan_compile_inputs {
     */
    uint8_t fragcolor_nr_cbufs;
 
+   /* Fragment shaders: alpha-to-coverage is off in every draw with this binary,
+    * see pan_nir_lower_fs_outputs(). */
+   bool no_alpha_to_coverage;
+
+   /* Only wanted with 32 registers, that is with all the threads (Bifrost v7 and
+    * Valhall). If it needs more, the compiler stops and leaves no binary and
+    * work_reg_count at 64. Not for vertex shaders. */
+   bool full_threads_only;
+
+   /* If set, the compiler writes here how many registers the shader wanted
+    * before the allocation, may be more than there are (Bifrost and Valhall).
+    * Not in pan_shader_info: the precompiled kernels contain that one as the
+    * host's compiler has it. */
+   unsigned *register_demand;
+
    nir_variable_mode robust_modes;
    /* Whether or not descriptor accesses should add additional robustness
     * checks. */

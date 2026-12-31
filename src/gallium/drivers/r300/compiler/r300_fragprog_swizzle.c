@@ -16,6 +16,7 @@
 
 #include "r300_reg.h"
 #include "radeon_compiler.h"
+#include "radeon_swizzle.h"
 
 #define MAKE_SWZ3(x, y, z) \
    (RC_MAKE_SWIZZLE(RC_SWIZZLE_##x, RC_SWIZZLE_##y, RC_SWIZZLE_##z, RC_SWIZZLE_ZERO))
@@ -41,9 +42,6 @@ static const struct swizzle_data native_swizzles[] = {
    {MAKE_SWZ3(HALF, HALF, HALF), R300_ALU_ARGC_HALF, 0, 0}};
 
 static const int num_native_swizzles = ARRAY_SIZE(native_swizzles);
-/* Only swizzles with srcp_stride != 0 can be used for presub, so
- * just the first five from the list. */
-static const int num_presub_swizzles = 5;
 
 /**
  * Find a native RGB swizzle that matches the given swizzle.
@@ -71,9 +69,8 @@ lookup_native_swizzle(unsigned int swizzle)
 }
 
 /**
- * Determines if the given swizzle is valid for r300/r400.  In most situations
- * it is better to use r300_swizzle_is_native() which can be accessed via
- * struct radeon_compiler *c; c->SwizzleCaps->IsNative().
+ * Determines if the given RGB swizzle is valid for R300/R400.
+ * rc_swizzle_is_native() also checks the opcode and source modifiers.
  */
 int
 r300_swizzle_is_native_basic(unsigned int swizzle)
@@ -133,58 +130,72 @@ r300_swizzle_is_native(rc_opcode opcode, struct rc_src_register reg)
    return 1;
 }
 
-static void
-r300_swizzle_split(struct rc_src_register src, unsigned int mask, struct rc_swizzle_split *split)
+static int
+r500_swizzle_is_native(rc_opcode opcode, struct rc_src_register reg)
 {
-   split->NumPhases = 0;
+   unsigned int relevant;
+   int i;
 
-   while (mask) {
-      unsigned int best_matchcount = 0;
-      unsigned int best_matchmask = 0;
-      int i, comp;
+   if (opcode == RC_OPCODE_TEX || opcode == RC_OPCODE_TXB || opcode == RC_OPCODE_TXP ||
+       opcode == RC_OPCODE_TXD || opcode == RC_OPCODE_TXL || opcode == RC_OPCODE_KIL) {
+      if (reg.Abs)
+         return 0;
 
-      unsigned num_swizzles =
-         src.File == RC_FILE_PRESUB ? num_presub_swizzles : num_native_swizzles;
+      /* Texture coordinates can be only read from temporary file,
+       * input is just a temporary with varying in it.
+       */
+      if (reg.File != RC_FILE_TEMPORARY && reg.File != RC_FILE_INPUT)
+         return 0;
 
-      for (i = 0; i < num_swizzles; ++i) {
-         const struct swizzle_data *sd = &native_swizzles[i];
-         unsigned int matchcount = 0;
-         unsigned int matchmask = 0;
-         for (comp = 0; comp < 3; ++comp) {
-            unsigned int swz;
-            if (!GET_BIT(mask, comp))
-               continue;
-            swz = GET_SWZ(src.Swizzle, comp);
-            if (swz == RC_SWIZZLE_UNUSED)
-               continue;
-            if (swz == GET_SWZ(sd->hash, comp)) {
-               /* check if the negate bit of current component
-                * is the same for already matched components */
-               if (matchmask && (!!(src.Negate & matchmask) != !!(src.Negate & (1 << comp))))
-                  continue;
+      if (opcode == RC_OPCODE_KIL && (reg.Swizzle != RC_SWIZZLE_XYZW || reg.Negate != RC_MASK_NONE))
+         return 0;
 
-               matchcount++;
-               matchmask |= 1 << comp;
-            }
+      for (i = 0; i < 4; ++i) {
+         unsigned int swz = GET_SWZ(reg.Swizzle, i);
+         if (swz == RC_SWIZZLE_UNUSED) {
+            reg.Negate &= ~(1 << i);
+            continue;
          }
-         if (matchcount > best_matchcount) {
-            best_matchcount = matchcount;
-            best_matchmask = matchmask;
-            if (matchmask == (mask & RC_MASK_XYZ))
-               break;
-         }
+         if (swz >= 4)
+            return 0;
       }
 
-      if (mask & RC_MASK_W)
-         best_matchmask |= RC_MASK_W;
+      if (reg.Negate)
+         return 0;
 
-      split->Phase[split->NumPhases++] = best_matchmask;
-      mask &= ~best_matchmask;
+      return 1;
+   } else if (opcode == RC_OPCODE_DDX || opcode == RC_OPCODE_DDY) {
+      /* DDX/MDH and DDY/MDV explicitly ignore incoming swizzles;
+       * if it doesn't fit perfectly into a .xyzw case... */
+      if (reg.Swizzle == RC_SWIZZLE_XYZW && !reg.Abs && !reg.Negate)
+         return 1;
+
+      return 0;
+   } else {
+      /* ALU instructions support almost everything */
+      relevant = 0;
+      for (i = 0; i < 3; ++i) {
+         unsigned int swz = GET_SWZ(reg.Swizzle, i);
+         if (swz != RC_SWIZZLE_UNUSED && swz != RC_SWIZZLE_ZERO)
+            relevant |= 1 << i;
+      }
+      if ((reg.Negate & relevant) && ((reg.Negate & relevant) != relevant))
+         return 0;
+
+      return 1;
    }
 }
 
-const struct rc_swizzle_caps r300_swizzle_caps = {.IsNative = r300_swizzle_is_native,
-                                                  .Split = r300_swizzle_split};
+bool
+rc_swizzle_is_native(const struct radeon_compiler *c, rc_opcode opcode,
+                     struct rc_src_register reg)
+{
+   if (c->type == RC_VERTEX_PROGRAM)
+      return true;
+
+   return c->is_r500 ? r500_swizzle_is_native(opcode, reg)
+                     : r300_swizzle_is_native(opcode, reg);
+}
 
 /**
  * Translate an RGB (XYZ) swizzle into the hardware code for the given

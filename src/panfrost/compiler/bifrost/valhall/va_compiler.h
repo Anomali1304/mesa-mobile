@@ -17,8 +17,12 @@ bool va_validate_fau(bi_instr *I);
 void va_validate(FILE *fp, bi_context *ctx);
 void va_repair_fau(bi_builder *b, bi_instr *I);
 void va_fuse_add_imm(bi_instr *I);
+/* Histogram keys of constants that fit one half of a FAU word */
+#define VA_CONST_KEY_HALF (1ull << 32)
+
 void va_lower_constants(bi_context *ctx, bi_instr *I, struct hash_table_u64 *counts, uint32_t min_fau_count);
 void va_promote_tex_desc(bi_context *ctx);
+bool va_op_is_tex_desc(enum bi_opcode op);
 void va_count_constants(bi_context *ctx, bi_instr *I, struct hash_table_u64 *counts);
 void va_lower_isel(bi_context *ctx);
 void va_assign_slots(bi_context *ctx);

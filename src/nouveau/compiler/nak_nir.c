@@ -180,8 +180,7 @@ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
 
       LOOP_OPT(nir, nir_shrink_vec_array_vars, nir_var_function_temp);
       LOOP_OPT(nir, nir_opt_deref);
-      if (LOOP_OPT(nir, nir_opt_memcpy))
-         LOOP_OPT(nir, nir_split_var_copies);
+      LOOP_OPT(nir, nir_opt_memcpy);
 
       LOOP_OPT(nir, nir_lower_vars_to_ssa);
 
@@ -401,7 +400,6 @@ nak_preprocess_nir(nir_shader *nir, const struct nak_compiler *nak)
 
    OPT(nir, nak_nir_lower_cmat, nak);
 
-   OPT(nir, nir_split_var_copies);
    OPT(nir, nir_split_struct_vars, nir_var_function_temp);
 
    nak_optimize_nir(nir, nak);
@@ -1510,73 +1508,6 @@ nak_nir_max_imm_offset(nir_intrinsic_instr *intrin, const void *data)
    }
 }
 
-static void
-nak_mesh_skew_attr_mark_used(struct lower_mesh_intrinsics_ctx *ctx,
-                             uint32_t base_addr,
-                             uint32_t range,
-                             bool per_primitive)
-{
-   if (base_addr == 0)
-      return;
-
-   const uint32_t start_bit_idx = nak_mesh_skew_attr_used_index(base_addr);
-   const uint32_t end_bit_idx = nak_mesh_skew_attr_used_index(base_addr + range);
-
-   if (per_primitive)
-      BITSET_SET_RANGE(ctx->skew_prim_attr_used, start_bit_idx, end_bit_idx - 1);
-   else
-      BITSET_SET_RANGE(ctx->skew_vert_attr_used, start_bit_idx, end_bit_idx - 1);
-}
-
-static bool
-nak_nir_gather_mesh_outputs(nir_shader *nir, struct lower_mesh_intrinsics_ctx *ctx)
-{
-   bool progress = false;
-
-   nir_foreach_function(func, nir) {
-      nir_foreach_block_safe(block, func->impl) {
-         nir_foreach_instr_safe(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-
-            nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
-
-            if (intrin->intrinsic != nir_intrinsic_store_per_primitive_output &&
-                intrin->intrinsic != nir_intrinsic_store_per_vertex_output)
-               continue;
-
-            nir_def *offset = intrin->src[2].ssa;
-            nir_io_semantics sem = nir_intrinsic_io_semantics(intrin);
-            uint32_t component = nir_intrinsic_component(intrin);
-            uint32_t base_addr = nak_varying_mesh_skew_attr_addr(ctx->nak, sem.location);
-
-            /* Skip non SPH attributes */
-            if (base_addr == 0)
-               continue;
-
-            base_addr += 4 * component;
-
-            uint32_t range;
-            if (nir_src_is_const(nir_src_for_ssa(offset))) {
-               uint32_t const_offset = nir_src_as_uint(nir_src_for_ssa(offset));
-
-               /* Tighten the range */
-               base_addr += const_offset * 16;
-               range = 4 * intrin->num_components;
-            } else {
-               range = (sem.num_slots - 1) * 16 + intrin->num_components * 4;
-            }
-
-            const bool is_per_primitive = intrin->intrinsic == nir_intrinsic_store_per_primitive_output;
-
-            nak_mesh_skew_attr_mark_used(ctx, base_addr, range, is_per_primitive);
-         }
-      }
-   }
-
-   return progress;
-}
-
 void
 nak_lower_nir_before_linking(nir_shader *nir, const struct nak_compiler *nak)
 {
@@ -1636,7 +1567,7 @@ nak_postprocess_nir(nir_shader *nir,
                     const struct nak_compiler *nak,
                     nir_variable_mode robust2_modes,
                     const struct nak_fs_key *fs_key,
-                    bool has_task_shader)
+                    const struct nak_mesh_key *mesh_key)
 {
    assert(nir->info.io_lowered);
 
@@ -1657,6 +1588,7 @@ nak_postprocess_nir(nir_shader *nir,
       .lower_first_invocation_to_ballot = true,
       .lower_read_first_invocation = true,
       .lower_elect = true,
+      .lower_coarse_derivs = true,
       .lower_quad_vote = true,
       .lower_inverse_ballot = true,
       .lower_rotate_to_shuffle = true
@@ -1776,15 +1708,7 @@ nak_postprocess_nir(nir_shader *nir,
    }
    case MESA_SHADER_MESH: {
       OPT(nir, nak_nir_lower_mesh_emulated_attributes);
-
-      struct lower_mesh_intrinsics_ctx ctx = {
-         .nak = nak,
-         .max_vertices_out = nir->info.mesh.max_vertices_out,
-         .max_primitives_out = nir->info.mesh.max_primitives_out,
-         .has_task_shader = has_task_shader,
-      };
-      OPT(nir, nak_nir_gather_mesh_outputs, &ctx);
-      OPT(nir, nak_nir_lower_mesh_intrinsics, &ctx);
+      OPT(nir, nak_nir_lower_mesh_intrinsics, nak, mesh_key);
       OPT(nir, nir_opt_constant_folding);
       break;
    }

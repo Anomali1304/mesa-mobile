@@ -27,7 +27,7 @@
 #ifndef ETNAVIV_FORMAT_H_
 #define ETNAVIV_FORMAT_H_
 
-#include "layout/eil_format.h"
+#include "layout/eil.h"
 #include "util/format/u_format.h"
 #include "pipe/p_state.h"
 #include <stdint.h>
@@ -66,6 +66,12 @@ static inline bool
 resolve_copies_one_sample(enum pipe_format format)
 {
    return util_format_is_pure_integer(format);
+}
+
+static inline bool
+texture_gathers_halves(enum pipe_format fmt)
+{
+   return util_format_get_component_bits(fmt, UTIL_FORMAT_COLORSPACE_RGB, 0) == 32;
 }
 
 #endif /* ETNAVIV_FORMAT_H_ */

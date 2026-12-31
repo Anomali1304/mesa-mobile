@@ -103,7 +103,7 @@ print_help()
       "- surface:bti(), sampler:index()\n"
       "- arg (table with command line arguments)\n"
       "- dump(ARRAY|MEM, COUNT)\n"
-      "- devinfo = { ver, verx10, has_dpas, has_bfloat16, max_slm_size }\n"
+      "- devinfo = { ver, verx10, has_fp8, has_dpas, has_bfloat16, max_slm_size }\n"
       "\n"
       "ASSEMBLY MACROS:\n"
       "- @eot, @syncnop, @barrier\n"
@@ -1701,6 +1701,24 @@ adjust_autoswsb_branch(gen_inst *inst, int old_ip, int new_ip,
    inst->src[src_idx].imm = (uint32_t)new_rel;
 }
 
+static gen_inst
+make_sync_nop(gen_swsb swsb)
+{
+   gen_inst sync = {
+      .opcode = GEN_OP_SYNC,
+      .exec_size = 1,
+      .no_mask = true,
+      .swsb = swsb,
+   };
+
+   sync.sync.func = GEN_SYNC_NOP;
+   sync.dst = gen_null();
+   sync.dst.region.hstride = 1;
+   sync.src[0] = gen_null();
+
+   return sync;
+}
+
 static void
 apply_autoswsb(executor_context *ec, gen_parse_params *parse)
 {
@@ -1713,7 +1731,7 @@ apply_autoswsb(executor_context *ec, gen_parse_params *parse)
       if (inst_is_unordered(ec->devinfo, inst) &&
           !(gen_inst_is_send(inst) && inst->send.eot) &&
           !(inst->swsb.regdist || inst->swsb.mode))
-         extra_syncs++;
+         extra_syncs += 2;
    }
 
    gen_inst *insts = ralloc_array(parse->mem_ctx, gen_inst,
@@ -1730,29 +1748,18 @@ apply_autoswsb(executor_context *ec, gen_parse_params *parse)
 
       old_to_new[i] = new_count;
 
-      if (!has_swsb) {
-         if (is_unordered) {
-            inst.swsb = gen_swsb_dst_dep(gen_swsb_sbid(GEN_SBID_SET, 0), 1);
-         } else {
+      if (!has_swsb && is_unordered) {
+         /* Not all unordered instructions can combine an all-pipes RegDist
+          * with an SBID, so emit a separate SYNC before the instruction.
+          */
+         insts[new_count++] = make_sync_nop(gen_swsb_regdist(1));
+         inst.swsb = gen_swsb_sbid(GEN_SBID_SET, 0);
+         insts[new_count++] = inst;
+         insts[new_count++] = make_sync_nop(gen_swsb_sbid(GEN_SBID_DST, 0));
+      } else {
+         if (!has_swsb)
             inst.swsb = gen_swsb_regdist(1);
-         }
-      }
-
-      insts[new_count++] = inst;
-
-      if (is_unordered && !has_swsb) {
-         gen_inst sync = {
-            .opcode = GEN_OP_SYNC,
-            .exec_size = 1,
-            .no_mask = true,
-            .swsb = gen_swsb_sbid(GEN_SBID_DST, 0),
-         };
-
-         sync.sync.func = GEN_SYNC_NOP;
-         sync.dst = gen_null();
-         sync.src[0] = gen_null();
-
-         insts[new_count++] = sync;
+         insts[new_count++] = inst;
       }
    }
    old_to_new[parse->num_insts] = new_count;
@@ -2857,6 +2864,9 @@ main(int argc, char *argv[])
 
       lua_pushinteger(L, E.devinfo.verx10);
       lua_setfield(L, -2, "verx10");
+
+      lua_pushboolean(L, E.devinfo.has_fp8);
+      lua_setfield(L, -2, "has_fp8");
 
       lua_pushboolean(L, E.devinfo.has_systolic);
       lua_setfield(L, -2, "has_dpas");

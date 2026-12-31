@@ -62,6 +62,18 @@ struct spirv_to_nir_options {
     */
    bool mediump_16bit_derivatives;
 
+   /* Round RelaxedPrecision-decorated float results of texture instructions to
+    * 16 bits, also if 32-bit math reads them. For drivers that run
+    * nir_opt_16bit_tex_image, which then folds the conversion.
+    */
+   bool mediump_16bit_tex;
+
+   /* The same for results that are not decorated, but whose image is. In GLSL ES
+    * a texture function returns the precision of its sampler, and glslang puts
+    * that on the image only. Does not apply to fetches and gathers.
+    */
+   bool mediump_16bit_tex_by_image;
+
    /* These really early AMD extensions don't have capabilities */
    bool amd_gcn_shader;
    bool amd_shader_ballot;

@@ -275,6 +275,16 @@ is_fmt_as_r10_g10b10_supported(struct pipe_screen *screen, struct st_egl_image *
       *native_supported = false;
       return true;
    }
+   if (out->format == PIPE_FORMAT_P010 &&
+       out->texture->format == PIPE_FORMAT_X6R10_X6G10X6B10_420_UNORM &&
+       screen->is_format_supported(screen, PIPE_FORMAT_X6R10_X6G10X6B10_420_UNORM,
+                                   PIPE_TEXTURE_2D,
+                                   out->texture->nr_samples,
+                                   out->texture->nr_storage_samples,
+                                   usage)) {
+      *native_supported = false;
+      return true;
+   }
    return false;
 }
 
@@ -342,6 +352,19 @@ is_i420_as_r8_g8_b8_420_supported(struct pipe_screen *screen,
    }
 
    return false;
+}
+
+static enum pipe_chroma_siting
+yuv_chroma_siting_to_pipe(unsigned siting)
+{
+   switch (siting) {
+   case __DRI_YUV_CHROMA_SITING_0:
+      return PIPE_CHROMA_SITING_0;
+   case __DRI_YUV_CHROMA_SITING_0_5:
+      return PIPE_CHROMA_SITING_0_5;
+   default:
+      return PIPE_CHROMA_SITING_DEFAULT;
+   }
 }
 
 /* whether the screen can use an EGLImage, natively or through lowering */
@@ -447,6 +470,7 @@ st_egl_image_target_renderbuffer_storage(struct gl_context *ctx,
       surf_tmpl.level = stimg.level;
       surf_tmpl.first_layer = stimg.layer;
       surf_tmpl.last_layer = stimg.layer;
+      surf_tmpl.yuv_full_range = stimg.yuv_range == __DRI_YUV_FULL_RANGE;
 
       /* an image with the fixed little-endian variant of its format */
       enum pipe_format format = surf_tmpl.format;
@@ -555,6 +579,12 @@ st_bind_egl_image(struct gl_context *ctx,
          }
          break;
       case PIPE_FORMAT_P010:
+         if (stimg->texture->format == PIPE_FORMAT_X6R10_X6G10X6B10_420_UNORM) {
+            texFormat = MESA_FORMAT_R10G10B10X2_UNORM;
+            texObj->RequiredTextureImageUnits = 1;
+            break;
+         }
+         FALLTHROUGH;
       case PIPE_FORMAT_P012:
       case PIPE_FORMAT_P016:
       case PIPE_FORMAT_P030:
@@ -708,6 +738,11 @@ st_bind_egl_image(struct gl_context *ctx,
 
    if (stimg->yuv_range == __DRI_YUV_FULL_RANGE)
       texObj->yuv_full_range = true;
+
+   texObj->yuv_chroma_siting_x =
+      yuv_chroma_siting_to_pipe(stimg->yuv_chroma_siting_x);
+   texObj->yuv_chroma_siting_y =
+      yuv_chroma_siting_to_pipe(stimg->yuv_chroma_siting_y);
 
    texObj->CompressionRate = stimg->texture->compression_rate;
 

@@ -135,6 +135,9 @@ gitlab-ci*.yml @eric
 /src/gallium/drivers/v3d/ @chema @jasuarez @itoral @apinheiro
 /src/gallium/drivers/vc4/ @chema @jasuarez @itoral @apinheiro
 
+# Earthqaic
+/src/gallium/drivers/earthqaic/ @zmckevitt-qcom @jhugo
+
 # Freedreno
 /src/gallium/drivers/freedreno/ @robclark
 
@@ -184,5 +187,5 @@ gitlab-ci*.yml @eric
 /src/gallium/drivers/svga/ @brianp @charmainel
 /src/gallium/winsys/svga/ @thomash @drawat
 
-# Magma GPU experimental crate: peripherally uploaded to crates.io
+# VirtGPU Kumquat FFI based on magma-gpu crate
 src/virtio/magma-gpu-rs @gurchetansingh @aruby @jmacnak @dextero1

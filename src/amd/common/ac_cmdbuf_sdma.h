@@ -9,9 +9,9 @@
 #define AC_CMDBUF_SDMA_H
 
 #include <stdbool.h>
+#include "amd_family.h"
 #include "util/format/u_formats.h"
 
-enum sdma_version;
 struct radeon_info;
 struct ac_cmdbuf;
 
@@ -35,7 +35,6 @@ struct ac_sdma_surf {
    } offset;
 
    bool is_compressed;
-   bool is_secure;
 
    /* Linear */
    struct {

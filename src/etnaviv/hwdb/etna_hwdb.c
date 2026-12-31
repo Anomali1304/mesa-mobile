@@ -39,6 +39,9 @@ etna_query_feature_db(struct etna_core_info *info)
    if (db->NNCoreCount)
       etna_core_enable_feature(info, ETNA_FEATURE_CORE_NPU);
 
+   if (db->COMPUTE_ONLY)
+      etna_core_disable_feature(info, ETNA_FEATURE_CORE_GPU);
+
    /* Features: */
    ETNA_FEATURE(REG_TessellationShaders, TESSELLATION_SHADERS);
    ETNA_FEATURE(REG_FastClear, FAST_CLEAR);
@@ -111,6 +114,8 @@ etna_query_feature_db(struct etna_core_info *info)
 
    ETNA_FEATURE(VIP_V7, VIP_V7);
    ETNA_FEATURE(NN_XYDP0, NN_XYDP0);
+   ETNA_FEATURE(NN_FLOAT_POST_MULT, NN_FLOAT_POST_MULT);
+   ETNA_FEATURE(TP_BFLOAT16, TP_BFLOAT16);
 
    ETNA_FEATURE(MSAA_FRAGMENT_OPERATION, MSAA_FRAGMENT_OPERATION);
    ETNA_FEATURE(REG_RSS8, S8);
@@ -131,6 +136,7 @@ etna_query_feature_db(struct etna_core_info *info)
       info->gpu.vertex_output_buffer_size = db->VertexOutputBufferSize;
       info->gpu.vertex_cache_size = db->VertexCacheSize;
       info->gpu.shader_core_count = db->NumShaderCores;
+      info->gpu.thread_count = db->ThreadCount;
       info->gpu.stream_count = db->Streams;
       info->gpu.max_registers = db->TempRegisters;
       info->gpu.pixel_pipes = db->NumPixelPipes;

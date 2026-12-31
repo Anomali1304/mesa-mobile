@@ -1058,17 +1058,22 @@ vec_find_msb(nir_builder *b, nir_def *value)
 }
 
 static nir_def *
-lower_dynamic_quad_broadcast(nir_builder *b, nir_intrinsic_instr *intrin,
-                             const nir_lower_subgroups_options *options)
+lower_coarse_deriv_to_quad(nir_builder *b, nir_intrinsic_instr *intrin)
 {
-   if (!options->lower_quad_broadcast_dynamic_to_const)
-      return lower_to_shuffle(b, intrin, options);
+   bool is_x = intrin->intrinsic == nir_intrinsic_ddx ||
+               intrin->intrinsic == nir_intrinsic_ddx_coarse;
+   nir_def *x0 = nir_quad_broadcast_imm(b, intrin->src[0].ssa, 0);
+   nir_def *x1 = nir_quad_broadcast_imm(b, intrin->src[0].ssa, is_x ? 1 : 2);
+   return nir_fsub(b, x1, x0);
+}
 
+static nir_def *
+lower_dynamic_quad_broadcast(nir_builder *b, nir_intrinsic_instr *intrin)
+{
    nir_def *dst = NULL;
 
    for (unsigned i = 0; i < 4; ++i) {
-      nir_def *qbcst = nir_quad_broadcast(b, intrin->src[0].ssa,
-                                          nir_imm_int(b, i));
+      nir_def *qbcst = nir_quad_broadcast_imm(b, intrin->src[0].ssa, i);
 
       if (i)
          dst = nir_bcsel(b, nir_ieq_imm(b, intrin->src[1].ssa, i),
@@ -1367,15 +1372,39 @@ lower_subgroups_instr(nir_builder *b, nir_instr *instr, void *_options)
    case nir_intrinsic_shuffle_down_intel:
       return lower_intel_shuffle(b, intrin);
 
-   case nir_intrinsic_quad_broadcast:
+   case nir_intrinsic_ddx:
+   case nir_intrinsic_ddy:
+      if (b->shader->options->coarse_ddx && options->lower_coarse_derivs)
+         return lower_coarse_deriv_to_quad(b, intrin);
+      break;
+
+   case nir_intrinsic_ddx_coarse:
+   case nir_intrinsic_ddy_coarse:
+      if (options->lower_coarse_derivs)
+         return lower_coarse_deriv_to_quad(b, intrin);
+      break;
+
+   case nir_intrinsic_quad_broadcast: {
+      bool is_dynamic = !nir_src_is_const(intrin->src[1]);
+
+      /* If we have native support for quad_broadcast which only works
+       * with a constant index, use it. Otherwise lower the quad_broadcast
+       * to a shuffle. */
+      if (is_dynamic && options->lower_quad_broadcast_dynamic_to_const)
+         return lower_dynamic_quad_broadcast(b, intrin);
+      else if (options->lower_quad ||
+               (is_dynamic && options->lower_quad_broadcast_dynamic))
+         return lower_to_shuffle(b, intrin, options);
+      else if (options->lower_to_scalar && intrin->num_components > 1)
+         return lower_subgroup_op_to_scalar(b, intrin, true);
+      break;
+   }
+
    case nir_intrinsic_quad_swap_horizontal:
    case nir_intrinsic_quad_swap_vertical:
    case nir_intrinsic_quad_swap_diagonal:
-      if (options->lower_quad ||
-          (options->lower_quad_broadcast_dynamic &&
-           intrin->intrinsic == nir_intrinsic_quad_broadcast &&
-           !nir_src_is_const(intrin->src[1])))
-         return lower_dynamic_quad_broadcast(b, intrin, options);
+      if (options->lower_quad)
+         return lower_to_shuffle(b, intrin, options);
       else if (options->lower_to_scalar && intrin->num_components > 1)
          return lower_subgroup_op_to_scalar(b, intrin, true);
       break;

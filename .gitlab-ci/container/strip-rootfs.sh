@@ -102,7 +102,6 @@ directories=(
   /etc/inid.d # sysvinit leftovers
   /etc/rc[0-6S].d
   /etc/init
-  /usr/lib/lsb
   /usr/lib/xtables # xtrables helpers
   /usr/lib/locale/* # should we keep C locale?
   /usr/sbin/*fdisk # partitioning
@@ -113,7 +112,6 @@ directories=(
   /usr/lib/*/libdb-5.3.so # libdb-5.3.so that is only used by this pam module ^
   /usr/lib/*/libnss_hesiod* # remove NSS support for nis, nisplus and hesiod
   /usr/lib/*/libnss_nis*
-  /usr/local/bin/mold
   /usr/local/bin/bindgen
   /usr/local/bin/cargo*
   /usr/local/bin/clippy*

@@ -148,8 +148,10 @@ va_mark_last(bi_context *ctx)
 
             /* If the register is overwritten this cycle, it is implicitly
              * discarded, but that won't show up in the liveness analysis.
+             * Unless only one half is overwritten and the other one is needed.
              */
-            I->src[s].discard |= bi_writes_reg(I, I->src[s].value);
+            I->src[s].discard |=
+               !I->keep_half && bi_writes_reg(I, I->src[s].value);
          }
 
          live = bi_postra_liveness_ins(live, I);

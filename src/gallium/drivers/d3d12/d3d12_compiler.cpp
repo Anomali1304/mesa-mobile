@@ -129,6 +129,17 @@ compile_nir(struct d3d12_context *ctx, struct d3d12_shader_selector *sel,
 
    NIR_PASS(_, nir, dxil_nir_scratch_and_shared_to_dxil);
 
+   NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
+   NIR_PASS(_, nir, nir_split_array_vars, nir_var_function_temp);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
+   NIR_PASS(_, nir, dxil_nir_flatten_var_arrays, nir_var_function_temp);
+   NIR_PASS(_, nir, dxil_nir_lower_var_bit_size, nir_var_function_temp,
+              screen->max_shader_model >= SHADER_MODEL_6_2 &&
+              screen->opts4.Native16BitShaderOpsSupported ? 16 : 32,
+              !screen->nir_options.lower_int64_options &&
+              screen->opts.DoublePrecisionFloatShaderOps ? 64 : 32);
+
    if (key->stage == MESA_SHADER_FRAGMENT && key->fs.multisample_disabled)
       NIR_PASS(_, nir, d3d12_disable_multisampling);
 
@@ -169,6 +180,11 @@ compile_nir(struct d3d12_context *ctx, struct d3d12_shader_selector *sel,
          shader->begin_srv_binding = MIN2(var->data.binding, shader->begin_srv_binding);
          shader->end_srv_binding = MAX2(var->data.binding + count, shader->end_srv_binding);
       }
+      /* Match nir_to_dxil() sampler emission so texture-only shaders
+       * (e.g. texel fetches or queries) avoid redundant sampler table updates.
+       */
+      if (glsl_type_get_sampler_count(var->type) > 0)
+         shader->has_samplers = true;
    }
 
    nir_foreach_image_variable(var, nir) {
@@ -234,6 +250,7 @@ struct d3d12_selection_context {
    bool needs_point_sprite_lowering;
    bool needs_vertex_reordering;
    unsigned provoking_vertex;
+   unsigned gs_provoking_vertex;
    bool alternate_tri;
    unsigned fill_mode_lowered;
    unsigned cull_mode_lowered;
@@ -386,6 +403,7 @@ needs_point_sprite_lowering(struct d3d12_context *ctx, const struct pipe_draw_in
    if (gs != NULL && !gs->is_variant) {
       /* There is an user GS; Check if it outputs points with PSIZE */
       return (gs->initial->info.gs.output_primitive == MESA_PRIM_POINTS &&
+              (gs->initial->info.outputs_written & VARYING_BIT_POS) &&
               (gs->initial->info.outputs_written & VARYING_BIT_PSIZ ||
                  ctx->gfx_pipeline_state.rast->base.point_size > 1.0) &&
               (gs->initial->info.gs.active_stream_mask == 1 ||
@@ -443,55 +461,62 @@ get_provoking_vertex(struct d3d12_selection_context *sel_ctx, bool *alternate, c
    *alternate = (mode == MESA_PRIM_TRIANGLE_STRIP || mode == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY) &&
                 (!gs || gs->is_variant ||
                  gs->initial->info.gs.vertices_out > u_prim_vertex_count(mode)->min);
-   return flatshade_first ? 0 : u_prim_vertex_count(mode)->min - 1;
-}
-
-bool
-has_flat_varyings(struct d3d12_context *ctx)
-{
-   struct d3d12_shader_selector *fs = ctx->gfx_stages[MESA_SHADER_FRAGMENT];
-
-   if (!fs)
-      return false;
-
-   nir_foreach_variable_with_modes(input, fs->initial,
-                                   nir_var_shader_in) {
-      if (input->data.interpolation == INTERP_MODE_FLAT &&
-          /* Disregard sysvals */
-          (input->data.location >= VARYING_SLOT_VAR0 ||
-             input->data.location <= VARYING_SLOT_TEX7))
-         return true;
-   }
-
-   return false;
+   return flatshade_first ? 0 : u_prim_vertex_count(u_reduced_prim(mode))->min - 1;
 }
 
 static bool
 needs_vertex_reordering(struct d3d12_selection_context *sel_ctx, const struct pipe_draw_info *dinfo)
 {
    struct d3d12_context *ctx = sel_ctx->ctx;
-   bool flat = ctx->has_flat_varyings;
+   struct d3d12_shader_selector *fs = ctx->gfx_stages[MESA_SHADER_FRAGMENT];
+   bool flat = fs && fs->has_flat_inputs;
    bool xfb = ctx->gfx_pipeline_state.num_so_targets > 0;
+   bool have_load_at_vertex = d3d12_screen(ctx->base.screen)->have_load_at_vertex;
+   struct d3d12_shader_selector *gs = ctx->gfx_stages[MESA_SHADER_GEOMETRY];
+   bool has_user_gs = gs && !gs->is_variant;
+   struct d3d12_shader_selector *last_vertex_stage =
+      has_user_gs ? gs : ctx->gfx_stages[MESA_SHADER_VERTEX];
+   bool last_vertex_stage_writes_pos =
+      last_vertex_stage &&
+      (last_vertex_stage->initial->info.outputs_written & VARYING_BIT_POS);
+   bool rasterizer_discard = (ctx->gfx_pipeline_state.rast &&
+                              ctx->gfx_pipeline_state.rast->base.rasterizer_discard) ||
+                             !last_vertex_stage_writes_pos;
 
-   if (fill_mode_lowered(ctx, dinfo) != PIPE_POLYGON_MODE_FILL)
+   sel_ctx->gs_provoking_vertex = 0;
+
+   if (sel_ctx->fill_mode_lowered != PIPE_POLYGON_MODE_FILL)
       return false;
 
-   /* TODO add support for line primitives */
-   if (u_reduced_prim((mesa_prim)dinfo->mode) == MESA_PRIM_LINES)
+   /* Only triangle primitives with last-vertex convention (provoking_vertex >= 2)
+    * need vertex reordering; points, lines, and first-vertex convention already
+    * match D3D12's native provoking vertex and strip winding order. */
+   if (sel_ctx->provoking_vertex < 2)
       return false;
 
-   /* When flat shading a triangle and provoking vertex is not the first one, we use load_at_vertex.
-      If not available for this adapter, or if it's a triangle strip, we need to reorder the vertices */
-   if (flat && sel_ctx->provoking_vertex >= 2 && (!d3d12_screen(ctx->base.screen)->have_load_at_vertex ||
-                                                  sel_ctx->alternate_tri))
+   if (has_user_gs ? !gs->can_lower_triangle_strip :
+       (dinfo->mode != MESA_PRIM_TRIANGLES && dinfo->mode != MESA_PRIM_TRIANGLE_STRIP))
+      return false;
+
+   /* When transform feedback is enabled and the output is a triangle strip, emitting
+    * odd triangles as (v2, v1, v3) preserves winding and keeps the provoking vertex in
+    * slot 2 for flat shading and XFB round-trip. Keep gs_provoking_vertex = 0 when
+    * rasterizer_discard is enabled or when the FS can read flat inputs via
+    * attributeAtVertex; otherwise rotate in the variant GS. */
+   if (xfb && sel_ctx->alternate_tri) {
+      if (flat && !have_load_at_vertex && !rasterizer_discard && !has_user_gs)
+         sel_ctx->gs_provoking_vertex = sel_ctx->provoking_vertex;
       return true;
+   }
 
-   /* When transform feedback is enabled and the output is alternating (triangle strip or triangle
-      strip with adjacency), we need to reorder vertices to get the order expected by OpenGL. This
-      only works when there is no flat shading involved. In that scenario, we don't care about
-      the provoking vertex. */
-   if (xfb && !flat && sel_ctx->alternate_tri) {
-      sel_ctx->provoking_vertex = 0;
+   /* When flat shading without XFB and provoking vertex is not the first one, we use
+    * attributeAtVertex when supported. Otherwise, or for triangle strips, we need to
+    * reorder the vertices. */
+   if (!xfb && flat && !rasterizer_discard &&
+       (has_user_gs ? have_load_at_vertex :
+                      (sel_ctx->alternate_tri || !have_load_at_vertex))) {
+      if (!has_user_gs)
+         sel_ctx->gs_provoking_vertex = sel_ctx->provoking_vertex;
       return true;
    }
 
@@ -609,7 +634,7 @@ d3d12_compare_varying_info(const d3d12_varying_info *expect, const d3d12_varying
       return true;
    }
 
-   return !memcmp(expect->slots, have->slots, sizeof(expect->slots[0]) * expect->max);
+   return !memcmp(expect->slots, have->slots, sizeof(expect->slots[0]) * (expect->max + 1));
 }
 
 
@@ -666,8 +691,7 @@ validate_geometry_shader_variant(struct d3d12_selection_context *sel_ctx)
    } else if (sel_ctx->needs_point_sprite_lowering) {
       key.passthrough = true;
    } else if (sel_ctx->needs_vertex_reordering) {
-      /* TODO support cases where flat shading (pv != 0) and xfb are enabled, or lines */
-      key.provoking_vertex = sel_ctx->provoking_vertex;
+      key.provoking_vertex = sel_ctx->gs_provoking_vertex;
       key.alternate_tri = sel_ctx->alternate_tri;
    }
 
@@ -742,7 +766,9 @@ d3d12_compare_shader_keys(struct d3d12_selection_context* sel_ctx, const d3d12_s
       break;
    case MESA_SHADER_TESS_EVAL:
       if (expect->ds.tcs_vertices_out != have->ds.tcs_vertices_out ||
-          expect->ds.prev_patch_outputs != have->ds.prev_patch_outputs)
+          expect->ds.prev_patch_outputs != have->ds.prev_patch_outputs ||
+          memcmp(expect->ds.prev_tcs_out_sig, have->ds.prev_tcs_out_sig,
+                 sizeof(expect->ds.prev_tcs_out_sig)) != 0)
          return false;
       break;
    case MESA_SHADER_FRAGMENT:
@@ -835,6 +861,8 @@ d3d12_shader_key_hash(const d3d12_shader_key *key)
    case MESA_SHADER_TESS_EVAL:
       hash += key->ds.tcs_vertices_out;
       hash += key->ds.prev_patch_outputs;
+      hash = _mesa_hash_data_with_seed(key->ds.prev_tcs_out_sig,
+                                       sizeof(key->ds.prev_tcs_out_sig), hash);
       break;
    default:
       /* No type specific information to hash for other stages. */
@@ -871,8 +899,7 @@ d3d12_fill_shader_key(struct d3d12_selection_context *sel_ctx,
       key->hs.all = 0;
       break;
    case MESA_SHADER_TESS_EVAL:
-      key->ds.tcs_vertices_out = 0;
-      key->ds.prev_patch_outputs = 0;
+      memset(&key->ds, 0, sizeof(key->ds));
       break;
    case MESA_SHADER_COMPUTE:
       memset(key->cs.workgroup_size, 0, sizeof(key->cs.workgroup_size));
@@ -889,13 +916,19 @@ d3d12_fill_shader_key(struct d3d12_selection_context *sel_ctx,
       key->prev_has_frac_outputs = prev->has_frac_outputs;
       key->prev_varying_frac_outputs = prev->varying_frac_outputs;
 
-      if (stage == MESA_SHADER_TESS_EVAL)
+      if (stage == MESA_SHADER_TESS_EVAL) {
          key->ds.prev_patch_outputs = prev->initial->info.patch_outputs_written;
+         if (prev->stage == MESA_SHADER_TESS_CTRL)
+            memcpy(key->ds.prev_tcs_out_sig, prev->tcs_out_sig, sizeof(key->ds.prev_tcs_out_sig));
+      }
 
       /* Set the provoking vertex based on the previous shader output. Only set the
-       * key value if the driver actually supports changing the provoking vertex though */
+       * key value if the driver actually supports changing the provoking vertex,
+       * polygon fill mode wasn't lowered to points or lines, and the GS didn't
+       * already rotate the provoking vertex to slot 0. */
       if (stage == MESA_SHADER_FRAGMENT && sel_ctx->ctx->gfx_pipeline_state.rast &&
-          !sel_ctx->needs_vertex_reordering &&
+          sel_ctx->fill_mode_lowered == PIPE_POLYGON_MODE_FILL &&
+          sel_ctx->gs_provoking_vertex == 0 &&
           d3d12_screen(sel_ctx->ctx->base.screen)->have_load_at_vertex)
          key->fs.provoking_vertex = sel_ctx->provoking_vertex;
 
@@ -909,10 +942,10 @@ d3d12_fill_shader_key(struct d3d12_selection_context *sel_ctx,
 
    if (next) {
       if (stage == MESA_SHADER_TESS_CTRL)
-         key->hs.next_patch_inputs = next->initial->info.patch_outputs_read;
+         key->hs.next_patch_inputs = next->initial->info.patch_inputs_read;
       key->next_varying_inputs = next->initial->info.inputs_read;
       if (BITSET_TEST(next->initial->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID))
-         key->next_varying_inputs |= VARYING_SLOT_PRIMITIVE_ID;
+         key->next_varying_inputs |= VARYING_BIT_PRIMITIVE_ID;
       key->next_has_frac_inputs = next->has_frac_inputs;
       key->next_varying_frac_inputs = next->varying_frac_inputs;
    }
@@ -955,6 +988,11 @@ d3d12_fill_shader_key(struct d3d12_selection_context *sel_ctx,
       key->fs.manual_depth_range = sel_ctx->manual_depth_range;
       key->fs.multisample_disabled = sel_ctx->ctx->gfx_pipeline_state.rast &&
          !sel_ctx->ctx->gfx_pipeline_state.rast->desc.MultisampleEnable;
+      if ((sel->initial->info.inputs_read & VARYING_BIT_PRIMITIVE_ID) &&
+          (!prev || prev->stage != MESA_SHADER_GEOMETRY || prev->is_variant) &&
+          (sel_ctx->ctx->initial_api_prim == MESA_PRIM_QUADS ||
+           sel_ctx->ctx->initial_api_prim == MESA_PRIM_QUAD_STRIP))
+         key->fs.quad_primitive_id = 1;
       if (sel_ctx->ctx->gfx_pipeline_state.blend &&
           sel_ctx->ctx->gfx_pipeline_state.blend->desc.RenderTarget[0].LogicOpEnable &&
           !sel_ctx->ctx->gfx_pipeline_state.has_float_rtv) {
@@ -1114,6 +1152,9 @@ select_shader_variant(struct d3d12_selection_context *sel_ctx, d3d12_shader_sele
 
       if (key.fs.manual_depth_range)
          NIR_PASS(_, new_nir_variant, d3d12_lower_depth_range);
+
+      if (key.fs.quad_primitive_id)
+         NIR_PASS(_, new_nir_variant, d3d12_lower_quad_primitive_id);
    }
 
 
@@ -1121,12 +1162,12 @@ select_shader_variant(struct d3d12_selection_context *sel_ctx, d3d12_shader_sele
       STATIC_ASSERT(sizeof(dxil_texture_swizzle_state) ==
                     sizeof(nir_lower_tex_shadow_swizzle));
 
-      NIR_PASS(_, new_nir_variant,
-                 nir_lower_tex_shadow,
-                 key.n_texture_states,
-                 key.sampler_compare_funcs,
-                 (nir_lower_tex_shadow_swizzle *) key.swizzle_state,
-                 false);
+      nir_lower_tex_shadow_options shadow_options = {};
+      shadow_options.n_states = key.n_texture_states;
+      shadow_options.compare_func = key.sampler_compare_funcs;
+      shadow_options.tex_swizzles = (const nir_lower_tex_shadow_swizzle *) key.swizzle_state;
+
+      NIR_PASS(_, new_nir_variant, nir_lower_tex_shadow, &shadow_options);
    }
 
    if (key.stage == MESA_SHADER_FRAGMENT) {
@@ -1182,7 +1223,7 @@ select_shader_variant(struct d3d12_selection_context *sel_ctx, d3d12_shader_sele
       /* Pad TES input signature so HS<->DS match for D3D12 pipeline validation. */
       if (new_nir_variant->info.stage == MESA_SHADER_TESS_EVAL &&
           prev->initial->info.stage == MESA_SHADER_TESS_CTRL) {
-         dxil_nir_pad_tes_input_signature(new_nir_variant, prev->initial);
+         NIR_PASS(_, new_nir_variant, dxil_nir_pad_tes_input_signature, prev->initial);
       }
 
       dxil_reassign_driver_locations(new_nir_variant, nir_var_shader_in, key.prev_varying_outputs,
@@ -1321,6 +1362,52 @@ update_so_info(struct pipe_stream_output_info *so_info,
    return so_outputs;
 }
 
+static void
+hash_glsl_type(blake3_hasher *ctx, const struct glsl_type *type)
+{
+   uint32_t hdr[] = {
+      (uint32_t)glsl_get_base_type(type),
+      glsl_get_vector_elements(type) | (glsl_get_matrix_columns(type) << 8),
+      glsl_get_length(type),
+   };
+   _mesa_blake3_update(ctx, hdr, sizeof(hdr));
+   if (glsl_type_is_array(type)) {
+      hash_glsl_type(ctx, glsl_get_array_element(type));
+   } else if (glsl_type_is_struct_or_ifc(type)) {
+      for (unsigned i = 0; i < glsl_get_length(type); i++)
+         hash_glsl_type(ctx, glsl_get_struct_field(type, i));
+   }
+}
+
+static bool
+can_lower_user_gs_triangle_strip(const nir_shader *nir)
+{
+   if (nir->info.gs.output_primitive != MESA_PRIM_TRIANGLE_STRIP ||
+       nir->info.gs.vertices_out <= 3)
+      return false;
+
+   uint32_t lowered_vertices = (uint32_t)(nir->info.gs.vertices_out - 2) * 3u;
+   uint32_t invocations = MAX2((uint32_t)nir->info.gs.invocations, 1u);
+   if (lowered_vertices * invocations > D3D12_GS_MAX_OUTPUT_VERTEX_COUNT_ACROSS_INSTANCES)
+      return false;
+
+   uint32_t output_scalars = 0;
+   nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
+      if (var->data.compact) {
+         output_scalars += glsl_get_aoa_size(var->type);
+      } else {
+         const struct glsl_type *type = var->type;
+         unsigned rows = glsl_count_vec4_slots(type, false, false);
+         if (glsl_type_is_array(type))
+            type = glsl_get_array_element(type);
+         unsigned cols = MIN2(glsl_get_component_slots(type), DXIL_IO_ROW_COMPONENTS);
+         output_scalars += rows * cols;
+      }
+   }
+   return lowered_vertices * output_scalars <=
+          D3D12_REQ_GS_INVOCATION_32BIT_OUTPUT_COMPONENT_LIMIT;
+}
+
 static struct d3d12_shader_selector *
 d3d12_create_shader_impl(struct d3d12_context *ctx,
                          struct d3d12_shader_selector *sel,
@@ -1385,6 +1472,13 @@ d3d12_create_shader_impl(struct d3d12_context *ctx,
                     (var->data.location - VARYING_SLOT_VAR0) *
                     DXIL_IO_ROW_COMPONENTS + var->data.location_frac);
       }
+      if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+          var->data.interpolation == INTERP_MODE_FLAT &&
+          /* Disregard sysvals */
+          (var->data.location >= VARYING_SLOT_VAR0 ||
+           (var->data.location >= VARYING_SLOT_COL0 &&
+            var->data.location <= VARYING_SLOT_TEX7)))
+         sel->has_flat_inputs = 1;
    }
    nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
       if (var->data.location >= VARYING_SLOT_VAR0 && var->data.location_frac) {
@@ -1393,6 +1487,32 @@ d3d12_create_shader_impl(struct d3d12_context *ctx,
                     (var->data.location - VARYING_SLOT_VAR0) *
                     DXIL_IO_ROW_COMPONENTS + var->data.location_frac);
       }
+   }
+
+   if (nir->info.stage == MESA_SHADER_GEOMETRY)
+      sel->can_lower_triangle_strip = can_lower_user_gs_triangle_strip(nir);
+
+   if (nir->info.stage == MESA_SHADER_TESS_CTRL) {
+      blake3_hasher hash_ctx;
+      _mesa_blake3_init(&hash_ctx);
+      _mesa_blake3_update(&hash_ctx, &nir->info.outputs_read, sizeof(nir->info.outputs_read));
+      _mesa_blake3_update(&hash_ctx, &nir->info.patch_outputs_read, sizeof(nir->info.patch_outputs_read));
+      nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
+         const struct glsl_type *elem =
+            nir_is_arrayed_io(var, MESA_SHADER_TESS_CTRL) ?
+            glsl_get_array_element(var->type) : var->type;
+         uint32_t info[] = {
+            (uint32_t)var->data.location,
+            var->data.location_frac | ((uint32_t)var->data.patch << 8) |
+               ((uint32_t)var->data.compact << 9) |
+               ((uint32_t)var->data.interpolation << 10) |
+               ((uint32_t)var->data.centroid << 13) |
+               ((uint32_t)var->data.sample << 14),
+         };
+         _mesa_blake3_update(&hash_ctx, info, sizeof(info));
+         hash_glsl_type(&hash_ctx, elem);
+      }
+      _mesa_blake3_final(&hash_ctx, sel->tcs_out_sig);
    }
 
    /* Keep this initial shader as the blue print for possible variants */

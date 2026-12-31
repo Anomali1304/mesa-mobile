@@ -980,6 +980,10 @@ deallocate_vgprs(wait_ctx& ctx, std::vector<aco_ptr<Instruction>>& instructions)
    imm.combine(bar.imm[ffs(storage_scratch) - 1]);
    imm.combine(bar.imm[ffs(storage_vgpr_spill) - 1]);
 
+   /* Only scratch stores matter, not loads or LDS stores */
+   imm =
+      wait_imm(wait_imm::unset_counter, wait_imm::unset_counter, wait_imm::unset_counter, imm.vs);
+
    /* Waiting for all stores is pointless */
    if (imm.vs == 0)
       return;
@@ -992,7 +996,7 @@ deallocate_vgprs(wait_ctx& ctx, std::vector<aco_ptr<Instruction>>& instructions)
 }
 
 bool
-check_clause_raw(std::bitset<512>& regs_written, Instruction* instr)
+check_clause_raw(bitset<512>& regs_written, Instruction* instr)
 {
    for (Operand op : instr->operands) {
       if (op.isConstant())
@@ -1036,7 +1040,7 @@ handle_block(Program* program, Block& block, wait_ctx& ctx)
        * memory instructions.
        */
       if ((i >= clause_end || !queued_imm.empty()) && !instr->isDS()) {
-         std::optional<std::bitset<512>> regs_written;
+         std::optional<bitset<512>> regs_written;
          for (clause_end = i + 1; clause_end < block.instructions.size(); clause_end++) {
             Instruction* next = block.instructions[clause_end].get();
             if (!should_form_clause(instr.get(), next))

@@ -636,7 +636,13 @@ find_ublock(struct ethosu_operation *operation, bool is_part_kernel)
          continue; /* Skip 2x1x16 for part-kernel 1x1 */
       }
 
-      if (ifm_bits == 8) {
+      if (is_reduce_sum) {
+         /* FORTOMEU */
+         /* For ReduceSum on U85-256, at any IFM width, Regor permits
+          * {4,1,8} and {2,2,8}, but not {2,1,16}. */
+         if (ublk.width == 2 && ublk.height == 1 && ublk.depth == 16)
+            continue;
+      } else if (ifm_bits == 8) {
          /* Skip {2,1,16} for 8-bit non-depthwise convolutions. */
          if (ublk.width == 2 && ublk.height == 1 && ublk.depth == 16 &&
              operation->type == ETHOSU_OPERATION_TYPE_CONVOLUTION &&
@@ -647,16 +653,12 @@ find_ublock(struct ethosu_operation *operation, bool is_part_kernel)
          if (!(ublk.width == 2 && ublk.height == 1 && ublk.depth == 16) &&
              (is_depthwise || is_pooling))
             continue;
-      } else if (is_reduce_sum) {
-         /* For 16/32-bit ReduceSum on U85-256, Regor permits
-          * {4,1,8} and {2,2,8}, but not {2,1,16}. */
-         if (ublk.width == 2 && ublk.height == 1 && ublk.depth == 16)
-            continue;
       }
 
       /* Minimum waste is better than aspect correct */
-      struct ethosu_block tmp = block_round_away(operation->ofm.shape, ublk);
-      int waste = block_elements(tmp) - block_elements(operation->ofm.shape);
+      struct ethosu_block ofm_shape = ethosu_untransposed_ofm_shape(operation);
+      struct ethosu_block tmp = block_round_away(ofm_shape, ublk);
+      int waste = block_elements(tmp) - block_elements(ofm_shape);
       DBG("UBLOCK: ublock %ux%ux%u: tmp=%ux%ux%u waste=%d\n",
           ublk.width, ublk.height, ublk.depth,
           tmp.width, tmp.height, tmp.depth, waste);
@@ -694,12 +696,13 @@ find_block_config_u85(struct ethosu_subgraph *subgraph, struct ethosu_operation 
    bool is_depthwise = operation->conv.depthwise;
    bool is_elementwise = (operation->type == ETHOSU_OPERATION_TYPE_ELTWISE);
    bool is_convolution = (operation->type == ETHOSU_OPERATION_TYPE_CONVOLUTION);
+   bool is_matmul = ethosu_operation_is_matmul(operation);
    bool is_equal_depth_op = is_elementwise || is_pooling || is_depthwise;
    bool is_sparse = operation->conv.weight_sparse;
 
    /* Determine if we should use kernel-first (part-kernel) scheduling for convolutions */
    bool is_part_kernel = false;
-   if (is_convolution) {
+   if (is_convolution && !is_matmul) {
       struct ethosu_block ifm_shape = operation->ifm.shape;
       int k = operation->kernel.width * operation->kernel.height;
       int s = is_sparse ? 10 : 5;
@@ -728,6 +731,11 @@ find_block_config_u85(struct ethosu_subgraph *subgraph, struct ethosu_operation 
    common.ofm_block_max.width = 128;  /* TODO: Get from screen */
    common.ofm_block_max.height = 128; /* TODO: Get from screen */
    common.ofm_block_max.depth = 1024; /* TODO: Get from screen */
+   common.ofm_block_max =
+      ethosu_transpose_block(common.ofm_block_max,
+                             ethosu_operation_transpose(operation));
+   assert(ethosu_operation_transpose(operation) == ETHOSU_TRANSPOSE_NONE ||
+          operation->ofm.tensor->layout == ETHOSU_LAYOUT_NHWC);
    common.ublock = ofm_ublock;
    common.granule.width = ofm_ublock.width;
    common.granule.height = ofm_ublock.height;
@@ -754,7 +762,19 @@ find_block_config_u85(struct ethosu_subgraph *subgraph, struct ethosu_operation 
                                  operation->kernel.width == 1 &&
                                  operation->kernel.height == 1;
 
+   int ifm_block_depth = 64;
+   if (is_part_kernel) {
+      ifm_block_depth = 16;
+   } else if (common.ifm_bits == 32 ||
+              ((macs == 128 || macs == 256) &&
+               ofm_ublock.depth == 16 && !is_sparse)) {
+      ifm_block_depth = 32;
+   } else if (is_sparse && common.ifm_bits == 8) {
+      ifm_block_depth = 128;
+   }
+
    if ((is_depthwise || is_pooling) && !is_memory_copy_pooling) {
+      common.ifm_block_depth = is_reduce_sum ? ifm_block_depth : 0;
       config.ofm_block = find_depthwise_config_u85(operation, common,
                                                    &config.ifm_block,
                                                    acc_ram_size_bytes,
@@ -766,19 +786,12 @@ find_block_config_u85(struct ethosu_subgraph *subgraph, struct ethosu_operation 
 
    /* Handle regular convolutions and memory-copy pooling - Full block search */
 
-   struct ethosu_block ofm_shape = operation->ofm.shape;
+   struct ethosu_block ofm_shape = ethosu_untransposed_ofm_shape(operation);
    struct ethosu_block ifm_shape = operation->ifm.shape;
 
-   int ifm_block_depth = 64;
-   if (is_part_kernel) {
-      ifm_block_depth = 16;
-   } else if (common.ifm_bits == 32 ||
-              ((macs == 128 || macs == 256) &&
-               ofm_ublock.depth == 16 && !is_sparse)) {
-      ifm_block_depth = 32;
-   } else if (is_sparse && common.ifm_bits == 8) {
-      ifm_block_depth = 128;
-   }
+   if (operation->ifm2.tensor &&
+       block_elements(operation->ifm2.shape) > block_elements(ifm_shape))
+      ifm_shape = operation->ifm2.shape;
 
    common.ifm_block_depth = ifm_block_depth;
 
@@ -887,7 +900,12 @@ find_block_config_u85(struct ethosu_subgraph *subgraph, struct ethosu_operation 
                   ifm_fetch *= full_blocks_d;
                }
 
-               float relative_cost = (ifm_fetch + weight_fetch) / ofm_elements;
+               float relative_cost;
+               if (is_matmul)
+                  relative_cost = (float)ofm_elements /
+                                  (height * width * depth);
+               else
+                  relative_cost = (ifm_fetch + weight_fetch) / ofm_elements;
 
                /* Bias for encompassing entire IFM */
                if (ifm_shape.width * ifm_shape.height * ifm_shape.depth <
@@ -905,7 +923,8 @@ find_block_config_u85(struct ethosu_subgraph *subgraph, struct ethosu_operation 
                      float coverage = (float)(ifm_shape.width * ifm_shape.height) /
                                       MAX2(coverage_w * coverage_h, 1);
 
-                     if (coverage <= best_coverage && (height <= 4 && width <= 4)) {
+                     if (coverage <= best_coverage &&
+                         ((height <= 4 && width <= 4) || is_matmul)) {
                         best_coverage = coverage;
                         choose_this = true;
                      }

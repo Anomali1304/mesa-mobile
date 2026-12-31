@@ -16,6 +16,7 @@
 #include "util/bitpack_helpers.h"
 #include "util/compiler.h"
 #include "vk_format.h"
+#include "vk_graphics_state.h"
 #include "vk_render_pass.h"
 #include "vk_standard_sample_locations.h"
 
@@ -2726,9 +2727,8 @@ nvk_flush_vp_state(struct nvk_cmd_buffer *cmd)
    struct nv_push *p =
       nvk_cmd_buffer_push(cmd, 18 * viewport_count + 4 * NVK_MAX_VIEWPORTS);
 
-   /* Nothing to do for MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT */
-
-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS) ||
+   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_DEPTH_CLAMP_RANGE) ||
        vp_broadcast_dirty) {
@@ -2750,7 +2750,9 @@ nvk_flush_vp_state(struct nvk_cmd_buffer *cmd)
          P_IMMD(p, NV9097, SET_SCISSOR_ENABLE(i), V_FALSE);
    }
 
-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS) || vp_broadcast_dirty) {
+   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS) ||
+       vp_broadcast_dirty) {
       for (unsigned i = 0; i < scissor_count; i++) {
          const VkRect2D *s = &dyn->vp.scissors[need_turing_vp_broadcast ? 0 : i];
          nvk_emit_scissor(cmd, p, s, i);
@@ -4225,6 +4227,23 @@ nvk_flush_cb_state(struct nvk_cmd_buffer *cmd)
    }
 }
 
+static void
+nvk_flush_feedback_loops_state(struct nvk_cmd_buffer *cmd)
+{
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+
+   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE)) {
+      bool zs_loop_enable = dyn->feedback_loops &
+         (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+
+      struct nv_push *p = nvk_cmd_buffer_push(cmd, 1);
+      P_IMMD_WORD(p, NV9097, SET_OPPORTUNISTIC_EARLY_Z_HYSTERESIS,
+                  zs_loop_enable ? ACCUMULATED_PRIM_AREA_THRESHOLD_LATEZ_ALWAYS
+                                 : ACCUMULATED_PRIM_AREA_THRESHOLD__512);
+   }
+}
+
 void
 nvk_cmd_flush_gfx_dynamic_state(struct nvk_cmd_buffer *cmd)
 {
@@ -4244,6 +4263,7 @@ nvk_cmd_flush_gfx_dynamic_state(struct nvk_cmd_buffer *cmd)
    nvk_flush_ms_state(cmd);
    nvk_flush_ds_state(cmd);
    nvk_flush_cb_state(cmd);
+   nvk_flush_feedback_loops_state(cmd);
 
    vk_dynamic_graphics_state_clear_dirty(dyn);
 }

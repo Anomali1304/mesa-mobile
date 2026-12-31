@@ -88,8 +88,53 @@ gather_output_intrin(nir_builder *b, nir_intrinsic_instr *intrin, void *_data)
    return true;
 }
 
+static bool
+is_discard(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_demote:
+   case nir_intrinsic_demote_if:
+   case nir_intrinsic_terminate:
+   case nir_intrinsic_terminate_if:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* The place right behind the last discard that every invocation passes. False
+ * if the shader does not discard. */
+static bool
+cursor_after_discards(nir_function_impl *impl, nir_cursor *cursor)
+{
+   foreach_list_typed_reverse(nir_cf_node, node, node, &impl->body) {
+      nir_foreach_block_in_cf_node(block, node) {
+         bool found = false;
+
+         nir_foreach_instr(instr, block) {
+            if (is_discard(instr)) {
+               *cursor = nir_after_instr(instr);
+               found = true;
+            }
+         }
+
+         if (found && node->type != nir_cf_node_block)
+            *cursor = nir_after_cf_node_and_phis(node);
+         if (found)
+            return true;
+      }
+   }
+
+   return false;
+}
+
+/* no_alpha_to_coverage: known to be off for all draws with this shader. */
 bool
-pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest, unsigned arch,
+pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest,
+                         bool no_alpha_to_coverage, unsigned arch,
                          const struct pan_model *model,
                          unsigned fragcolor_nr_cbufs)
 {
@@ -121,6 +166,19 @@ pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest, unsigned arch,
 
    b->cursor = nir_after_impl(impl);
 
+   /* In a shader that discards, depth and stencil are tested and written by
+    * ATEST, and no later fragment of the same pixel gets past that point
+    * before. So do it as soon as the coverage is known and not after all the
+    * shading: ATEST only needs the colour for alpha-to-coverage. Memory writes
+    * have to happen before the tests can kill the invocation, and a shader
+    * that reads depth or stencil wants what was there before. */
+   const bool early_atest =
+      !skip_atest && no_alpha_to_coverage && !out.coverage && !out.depth &&
+      !out.stencil && !shader->info.writes_memory &&
+      !(shader->info.outputs_read & (BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
+                                     BITFIELD64_BIT(FRAG_RESULT_STENCIL))) &&
+      cursor_after_discards(impl, &b->cursor);
+
    nir_def *coverage;
    if (out.coverage) {
       /* For sample masks coming from the client, we have to AND with the
@@ -139,7 +197,7 @@ pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest, unsigned arch,
     *    zero"
     */
    nir_def *alpha;
-   if (color0 && glsl_type_is_float_16_32(color0->type))
+   if (color0 && glsl_type_is_float_16_32(color0->type) && !early_atest)
       alpha = nir_channel(b, nir_load_var(b, color0), 3);
    else
       alpha = nir_imm_float(b, 1.0f);
@@ -162,6 +220,9 @@ pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest, unsigned arch,
          nir_demote_if(b, nir_ieq_imm(b, nir_u2u16(b, coverage), 0));
       }
    }
+
+   if (early_atest)
+      b->cursor = nir_after_impl(impl);
 
    /* We discard depth/stencil writes if early fragment tests is forced. */
    if ((out.depth || out.stencil) && !shader->info.fs.early_fragment_tests) {

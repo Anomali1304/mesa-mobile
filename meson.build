@@ -32,6 +32,14 @@ else
   libname_suffix = 'so'
 endif
 
+# X servers and DRI loaders open DRI drivers as <driver>_dri.so, even on
+# Darwin where loadable modules use .so instead of .dylib.
+if host_machine.system() == 'darwin'
+  dri_driver_suffix = 'so'
+else
+  dri_driver_suffix = libname_suffix
+endif
+
 cc = meson.get_compiler('c')
 cpp = meson.get_compiler('cpp')
 fs = import('fs')
@@ -93,6 +101,8 @@ pre_args = [
   '-D__STDC_FORMAT_MACROS',
   '-D__STDC_LIMIT_MACROS',
   '-DPACKAGE_VERSION="@0@"'.format(project_version),
+  # Just the numeric major.minor.patch, without suffixes like -devel or -rc1.
+  '-DPACKAGE_VERSION_NUMERIC="@0@"'.format(meson.project_version().split('-')[0]),
 ]
 # Arguments for c or cpp compiler, can be compiler options
 c_cpp_args = []
@@ -207,7 +217,7 @@ elif gallium_drivers.contains('all')
    gallium_drivers = [
      'r300', 'r600', 'radeonsi', 'crocus', 'v3d', 'vc4', 'freedreno', 'etnaviv', 'i915',
      'nouveau', 'svga', 'tegra', 'virgl', 'lima', 'panfrost', 'llvmpipe', 'softpipe', 'iris',
-     'zink', 'd3d12', 'asahi', 'rocket', 'ethosu'
+     'zink', 'd3d12', 'asahi', 'rocket', 'ethosu', 'earthqaic_experimental'
    ]
 endif
 
@@ -237,6 +247,7 @@ with_gallium_d3d12 = gallium_drivers.contains('d3d12')
 with_gallium_asahi = gallium_drivers.contains('asahi')
 with_gallium_rocket = gallium_drivers.contains('rocket')
 with_gallium_ethosu = gallium_drivers.contains('ethosu')
+with_gallium_earthqaic = gallium_drivers.contains('earthqaic_experimental')
 foreach gallium_driver : gallium_drivers
   pre_args += '-DHAVE_@0@'.format(gallium_driver.to_upper())
 endforeach
@@ -249,7 +260,8 @@ with_llvm = with_llvm \
   .enable_if(with_gallium_i915, error_message : 'i915 Gallium driver requires LLVM for vertex shaders') \
   .enable_if(with_gallium_llvmpipe, error_message : 'LLVMPipe Gallium driver requires LLVM') \
   .enable_if(with_gallium_r300 and r300_needs_draw and draw_with_llvm, error_message : 'R300 Gallium driver requires LLVM for vertex shaders on IGP parts') \
-  .enable_if(with_gallium_radeonsi and amd_with_llvm, error_message : 'RadeonSI Gallium driver configured to require LLVM')
+  .enable_if(with_gallium_radeonsi and amd_with_llvm, error_message : 'RadeonSI Gallium driver configured to require LLVM') \
+  .enable_if(with_gallium_earthqaic, error_message : 'Earthqaic Gallium driver requires LLVM')
 
 # compatibility for "swrast" as an internal-ish driver name
 with_gallium_swrast = with_gallium_softpipe or with_gallium_llvmpipe
@@ -298,7 +310,7 @@ elif _vulkan_drivers.contains('all')
    _vulkan_drivers = ['amd', 'intel', 'intel_hasvk', 'swrast',
                       'freedreno', 'panfrost', 'virtio', 'broadcom',
                       'imagination', 'microsoft-experimental',
-                      'nouveau', 'asahi', 'gfxstream', 'kosmickrisp']
+                      'nouveau', 'asahi', 'kosmickrisp']
 endif
 
 with_intel_vk = _vulkan_drivers.contains('intel')
@@ -314,7 +326,6 @@ with_imagination_srv = get_option('imagination-srv')
 with_microsoft_vk = _vulkan_drivers.contains('microsoft-experimental')
 with_nouveau_vk = _vulkan_drivers.contains('nouveau')
 with_asahi_vk = _vulkan_drivers.contains('asahi')
-with_gfxstream_vk = _vulkan_drivers.contains('gfxstream')
 with_kosmickrisp_vk = _vulkan_drivers.contains('kosmickrisp')
 with_any_vk = _vulkan_drivers.length() != 0
 
@@ -386,7 +397,7 @@ if with_virtio_vk
 endif
 
 with_dri = false
-if with_gallium and (system_has_kms_drm or (with_gallium_zink and (freedreno_kmds.contains('kgsl') or host_machine.system() == 'darwin')))
+if with_gallium and (system_has_kms_drm or freedreno_kmds.contains('kgsl') or host_machine.system() == 'darwin')
   _glx = get_option('glx')
   _egl = get_option('egl')
   if _glx == 'dri' or _egl.enabled() or (_glx == 'disabled' and _egl.allowed())
@@ -506,7 +517,7 @@ if _platforms.contains('auto')
   elif host_machine.system() == 'windows'
     _platforms = ['windows']
   elif host_machine.system() == 'darwin'
-    _platforms = ['x11', 'macos']
+    _platforms = ['x11', 'macos', 'wayland']
   else
     error('Unknown OS @0@. Please pass -Dplatforms to set platforms. Patches gladly accepted to fix this.'.format(
           host_machine.system()))
@@ -520,27 +531,6 @@ with_platform_haiku = _platforms.contains('haiku')
 with_platform_windows = _platforms.contains('windows')
 with_platform_macos = _platforms.contains('macos')
 with_platform_display = system_has_kms_drm and not cc.has_define('__ANDROID__')
-
-with_gfxstream_emulated_android = with_gfxstream_vk and with_platform_android and host_machine.system() == 'linux'
-if with_gfxstream_emulated_android
-  # When building the android_stub with a non-Bionic sysroot/target, we to have
-  # define macros that are typically in <sys/cdefs.h> when using a Bionic
-  # sysroot
-  pre_args += '-D__INTRODUCED_IN(api_level)='
-
-  # We don't want to build Vulkan common code when running the emulated
-  # gfxstream Android platform.  This causes issues when building in
-  # tandem with host Lavapipe.
-  #
-  # TODO(gfxstream-devs@): Modifying the user-provided platform can be removed
-  # when Cuttlefish moves it's host library builds off Soong, and on to Github.
-  # For now, add basic sanity checks before modifying user arguments.
-  if _platforms.contains('android') and _platforms.length() != 1
-    error('You cannot enable platform "android" at the same time as another platform')
-  endif
-  _platforms = []
-  with_platform_android = false
-endif
 
 with_glx = get_option('glx')
 if with_glx == 'auto'
@@ -643,6 +633,13 @@ foreach platform : _platforms
   pre_args += '-DHAVE_@0@_PLATFORM'.format(platform.to_upper())
 endforeach
 
+# Build the glapi table helpers that wrap a dispatch table of another OpenGL library:
+# _glapi_create_table_from_handle() and _glapi_table_patch().
+with_glapi_gentable = with_dri and ['apple', 'windows'].contains(with_dri_platform)
+if with_glapi_gentable
+  pre_args += '-DHAVE_GLAPI_GENTABLE'
+endif
+
 if with_platform_android and get_option('platform-sdk-version') >= 29
   # By default the NDK compiler, at least, emits emutls references instead of
   # ELF TLS, even when building targeting newer API levels.  Make it actually do
@@ -671,10 +668,25 @@ if not have_mtls_dialect
     # The way to specify the TLSDESC dialect is architecture-specific.
     # We probe both because there is not a fallback guaranteed to work for all
     # future architectures.
+    #
+    # The TLS access has to live in a shared library: in an executable the
+    # linker relaxes it, even with -fpic, so the test would pass without libc
+    # support (e.g. glibc on RISC-V, which rejects R_RISCV_TLSDESC).
+    conftest_tlsdesc = files('build-support/conftest-tlsdesc.c')
+    conftest_tlsdesc_dir = join_paths(meson.project_build_root(), 'meson-private')
+    conftest_tlsdesc_lib = join_paths(conftest_tlsdesc_dir, 'libconftest-tlsdesc.so')
     foreach tlsdesc_arg : ['-mtls-dialect=gnu2', '-mtls-dialect=desc']
-      # -fpic to force dynamic tls, otherwise TLS relaxation defeats check
-      tlsdesc_test = cc.run('int __thread x; int main() { return x; }',
-                            args: [tlsdesc_arg, '-fpic'],
+      tlsdesc_lib = run_command(cc.cmd_array(), get_option('c_args'),
+                                get_option('c_link_args'), tlsdesc_arg,
+                                '-fpic', '-shared', '-DCONFTEST_TLSDESC_LIB',
+                                '-o', conftest_tlsdesc_lib, conftest_tlsdesc,
+                                check : false)
+      if tlsdesc_lib.returncode() != 0
+        continue
+      endif
+      tlsdesc_test = cc.run(conftest_tlsdesc,
+                            args: [conftest_tlsdesc_lib,
+                                   '-Wl,-rpath,' + conftest_tlsdesc_dir],
                             name: tlsdesc_arg)
       if tlsdesc_test.returncode() == 0 and (
             # check for lld 13 bug: https://gitlab.freedesktop.org/mesa/mesa/-/issues/5665
@@ -725,11 +737,12 @@ endif
 
 dep_dxheaders = null_dep
 if with_gallium_d3d12 or with_microsoft_clc or with_microsoft_vk or (with_any_vk and host_machine.system() == 'windows')
-  dep_dxheaders = dependency('directx-headers', required : false)
+  dep_dxheaders = dependency('directx-headers', required : false, include_type : 'system')
   if not dep_dxheaders.found()
     dep_dxheaders = dependency('DirectX-Headers',
-      version : '>= 1.619.1',
+      version : '>= 1.620.2',
       fallback : ['DirectX-Headers', 'dep_dxheaders'],
+      include_type : 'system',
       required : with_gallium_d3d12 or with_microsoft_vk
     )
   endif
@@ -875,6 +888,7 @@ dep_va = dependency(
   _dep_va_name, version : '>= 1.8.0',
   required : _va,
   allow_fallback : allow_fallback_for_libva,
+  include_type : 'system',
   default_options : [ 'c_std=none' ]
 )
 if dep_va.found()
@@ -947,14 +961,12 @@ if with_gallium_rusticl
   endif
 endif
 
-with_virtgpu_kumquat = get_option('virtgpu_kumquat') and with_gfxstream_vk
-
 with_any_rust = [
   with_gallium_rusticl,
   with_nouveau_vk,
   with_panfrost_rust,
   with_tools.contains('etnaviv'),
-  with_virtgpu_kumquat,
+  with_gallium_earthqaic,
 ].contains(true)
 
 if with_any_rust
@@ -1011,6 +1023,21 @@ if with_any_rust
 
     # Being explicit has value, allow it.
     '-Aclippy::question_mark',
+
+    # While using iter().enumerate() is prefered it shouldn't be linted.
+    '-Aclippy::needless_range_loop',
+
+    # Not important enough to warn about.
+    '-Aclippy::get_first',
+
+    # We know it's bad, no point in complaining.
+    '-Aclippy::too_many_arguments',
+
+    # This is more useful for libraries, we don't care
+    '-Aclippy::new_without_default',
+
+    # This will be a programming bug in 99.9% of all cases
+    '-Dclippy::reversed_empty_ranges',
   ]
 
   rust_2024_lint_args = [
@@ -1115,7 +1142,7 @@ endif
 pre_args += '-DGLAPI_EXPORT_PROTO_ENTRY_POINTS=@0@'.format(with_glapi_export_proto_entry_points.to_int())
 
 with_android_stub = get_option('android-stub')
-need_android_stub = with_platform_android or with_gfxstream_emulated_android
+need_android_stub = with_platform_android
 if with_android_stub and not need_android_stub
   error('`-D android-stub=true` makes no sense without `-D platforms=android` or emulated Android')
 endif
@@ -1155,7 +1182,7 @@ if with_platform_android
   endif
   pre_args += '-DANDROID_API_LEVEL=' + get_option('platform-sdk-version').to_string()
   if get_option('android-strict')
-    pre_args += '-DANDROID_STRICT'
+    pre_args += '-DMESA_ANDROID_STRICT'
   endif
 endif
 
@@ -1405,7 +1432,7 @@ cpp_msvc_compat_args = []
 soong_compat_c_args = []
 soong_compat_cpp_args = []
 ld_args_gc_sections = []
-if cc.get_argument_syntax() == 'msvc'
+if cc.get_argument_syntax() == 'msvc' and cc.get_id() != 'clang-cl'
   _trial = [
     '/wd4018',  # signed/unsigned mismatch
     '/wd4056',  # overflow in floating-point constant arithmetic
@@ -1452,7 +1479,6 @@ else
     '-Wno-unknown-pragmas',
     '-fzero-init-padding-bits=unions',
     # Clang
-    '-Wno-microsoft-enum-value',
     '-Wno-unused-function',
     '-fansi-escape-codes',
   ]
@@ -1475,7 +1501,6 @@ else
     '-Wno-unknown-pragmas',
     '-fzero-init-padding-bits=unions',
     # Clang
-    '-Wno-microsoft-enum-value',
     '-fansi-escape-codes',
   ]
 
@@ -1494,8 +1519,9 @@ else
   # own sections and GC the sections after linking.  This lets drivers
   # drop shared code unused by that specific driver (particularly
   # relevant for Vulkan drivers).
-  if cc.links('static char unused() { return 5; } int main() { return 0; }',
-              args : '-Wl,--gc-sections', name : 'gc-sections')
+  if (cc.get_argument_syntax() != 'msvc' and
+      cc.links('static char unused() { return 5; } int main() { return 0; }',
+               args : '-Wl,--gc-sections', name : 'gc-sections'))
     ld_args_gc_sections += '-Wl,--gc-sections'
     _trial_c += ['-ffunction-sections', '-fdata-sections']
     _trial_cpp += ['-ffunction-sections', '-fdata-sections']
@@ -1855,7 +1881,8 @@ endif
 
 # Check for some linker flags
 ld_args_bsymbolic = []
-if cc.links('int main() { return 0; }', args : '-Wl,-Bsymbolic', name : 'Bsymbolic')
+if host_machine.system() != 'windows' and cc.links('int main() { return 0; }',
+                                                   args : '-Wl,-Bsymbolic', name : 'Bsymbolic')
   ld_args_bsymbolic += '-Wl,-Bsymbolic'
 endif
 ld_args_nodelete = []
@@ -1870,7 +1897,7 @@ if host_machine.system() != 'windows' and cc.links('int main() { return 0; }',
   with_ld_version_script = true
 endif
 with_ld_dynamic_list = false
-if cc.links('int main() { return 0; }',
+if host_machine.system() != 'windows' and cc.links('int main() { return 0; }',
             args : '-Wl,--dynamic-list=@0@'.format(
               join_paths(meson.current_source_dir(), 'build-support/conftest.dyn')),
             name : 'dynamic-list')
@@ -2043,9 +2070,9 @@ else
   llvm_modules += ['mcjit']
 endif
 
-if (with_amd_vk or with_gallium_radeonsi) and amd_with_llvm
+if ((with_amd_vk or with_gallium_radeonsi) and amd_with_llvm) or llvm_with_orcjit
   _llvm_version = '>= 18.0.0'
-elif with_clc or llvm_with_orcjit
+elif with_clc
   _llvm_version = '>= 15.0.0'
 else
   _llvm_version = '>= 8.0.0'
@@ -2400,7 +2427,7 @@ if with_platform_x11
   endif
   if with_glx == 'dri'
     dep_glproto = dependency('glproto', version : dep_glproto_version)
-    if with_dri_platform == 'drm' or with_dri_platform == 'pseudo-drm'
+    if with_dri_platform in ['drm', 'pseudo-drm', 'apple']
       if with_glx_direct
         dep_xxf86vm = dependency('xxf86vm')
       endif
@@ -2654,6 +2681,9 @@ if with_glx == 'dri'
     if with_glx_direct
       gl_priv_reqs += 'xxf86vm'
     endif
+  endif
+  if with_dri_platform == 'apple' and with_glx_direct
+    gl_priv_reqs += 'xxf86vm'
   endif
 endif
 if dep_libdrm.found()

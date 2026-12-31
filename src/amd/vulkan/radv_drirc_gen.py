@@ -100,7 +100,10 @@ def declare_options():
         B("radv_gfx11_full_size_cp_dma", False,
           ("Don't limit CP DMA to 32K sizes per packet on GFX11+. " +
            "Please test this and document which GFX11+ chips have broken CP DMA with sizes > 32K."),
-          c_name="gfx11_full_size_cp_dma")
+          c_name="gfx11_full_size_cp_dma"),
+        B("radv_hide_modifiers_bit31", False,
+          "Hide DRM format modifiers that have bit 31 set to work around a Chromium bug.",
+          c_name="hide_modifiers_bit31")
     ]
 
     performance_options = [
@@ -166,6 +169,9 @@ def declare_options():
         B("radv_clear_lds", False,
           "Clear LDS at the end of shaders. Might decrease performance.",
           c_name="clear_lds"),
+        B("radv_emulate_second_gfx_queue", False,
+          "Provide a second graphics queue for applications that require it, like the Android framework",
+          c_name="emulate_second_gfx_queue"),
         I("override_vram_size", -1, -1, 2147483647,
           "Override the VRAM size advertised to the application in MiB (-1 = default)",
           c_name="override_vram_size"),

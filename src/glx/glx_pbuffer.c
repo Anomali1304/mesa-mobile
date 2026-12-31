@@ -48,8 +48,8 @@
  * display so we can dispatch through its drawable_vtable.  Every screen on a
  * display uses the same backend, so the first non-NULL screen suffices.
  */
-static struct glx_screen *
-any_screen(Display *dpy)
+struct glx_screen *
+__glXAnyScreen(Display *dpy)
 {
    struct glx_display *priv = __glXInitialize(dpy);
    int n, i;
@@ -219,14 +219,6 @@ DestroyDRIDrawable(Display *dpy, GLXDrawable drawable)
 #endif
 }
 
-/* TODO: delete these after more refactoring */
-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL) && !defined(GLX_USE_WINDOWSGL)
-int
-dri3_get_buffer_age(__GLXDRIdrawable *pdraw);
-int
-kopper_get_buffer_age(__GLXDRIdrawable *pdraw);
-#endif
-
 /**
  * Get a drawable's attribute.
  *
@@ -251,8 +243,8 @@ __glXQueryDrawable(Display * dpy, GLXDrawable drawable,
    unsigned int num_attributes;
    int found = 0;
 
-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)
-   __GLXDRIdrawable *pdraw;
+#if defined(GLX_DIRECT_RENDERING)
+   __GLXDRIdrawable *pdraw = NULL;
 #endif
 
    if (dpy == NULL)
@@ -279,7 +271,7 @@ __glXQueryDrawable(Display * dpy, GLXDrawable drawable,
    if (!opcode)
       return 0;
 
-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL) && !defined(GLX_USE_WINDOWSGL)
+#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_WINDOWSGL)
    pdraw = GetGLXDRIDrawable(dpy, drawable);
 
    if (attribute == GLX_BACK_BUFFER_AGE_EXT) {
@@ -303,15 +295,13 @@ __glXQueryDrawable(Display * dpy, GLXDrawable drawable,
 
       psc = pdraw->psc;
 
-      if (psc->display->driver == GLX_DRIVER_DRI3)
-         *value = dri3_get_buffer_age(pdraw);
-      else if (psc->display->driver == GLX_DRIVER_ZINK_YES)
-         *value = kopper_get_buffer_age(pdraw);
+      if (psc->driScreen.getBufferAge)
+         *value = psc->driScreen.getBufferAge(pdraw);
 
       return 1;
    }
 
-   if (pdraw) {
+   if (pdraw && pdraw->psc->driScreen.getSwapInterval) {
       if (attribute == GLX_SWAP_INTERVAL_EXT) {
          *value = abs(pdraw->psc->driScreen.getSwapInterval(pdraw));
          return 1;
@@ -325,7 +315,7 @@ __glXQueryDrawable(Display * dpy, GLXDrawable drawable,
    }
 #endif
 
-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL) && !defined(GLX_USE_WINDOWSGL)
+#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_WINDOWSGL)
    /* The server has no GLX drawable to query: the size comes from the X
     * drawable, and nothing else is available.
     */
@@ -381,7 +371,7 @@ __glXQueryDrawable(Display * dpy, GLXDrawable drawable,
             }
          }
 
-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)
+#if defined(GLX_DIRECT_RENDERING)
          if (pdraw != NULL) {
             if (!pdraw->textureTarget)
                pdraw->textureTarget =
@@ -399,7 +389,7 @@ __glXQueryDrawable(Display * dpy, GLXDrawable drawable,
    UnlockDisplay(dpy);
    SyncHandle();
 
-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)
+#if defined(GLX_DIRECT_RENDERING)
    if (pdraw && attribute == GLX_FBCONFIG_ID && !found) {
       /* If we failed to lookup the GLX_FBCONFIG_ID, it may be because the drawable is
        * a bare Window, so try differently by first figure out its visual, then GLX
@@ -471,18 +461,13 @@ protocolDestroyDrawable(Display *dpy, GLXDrawable drawable, CARD32 glxCode)
 /**
  * Create a GLX drawable (window, pixmap, or pbuffer).
  *
- * For pbuffers, \c xDrawable is unused and a fresh XID is allocated for the
- * pbuffer.  \c width, \c height and \c size_in_attribs are only consulted
- * for pbuffers; \c size_in_attribs is GL_TRUE when the caller has already
- * embedded GLX_PBUFFER_WIDTH / GLX_PBUFFER_HEIGHT in \c attrib_list (GLX 1.3
- * glXCreatePbuffer) and GL_FALSE when the caller passes width/height as
- * separate arguments (glXCreateGLXPbufferSGIX).
+ * For pbuffers, \c xDrawable is unused, a fresh XID is allocated, and the
+ * dimensions are passed via GLX_PBUFFER_WIDTH and GLX_PBUFFER_HEIGHT in
+ * \c attrib_list.
  */
 static GLXDrawable
 CreateDrawable(Display *dpy, struct glx_config *config,
-               Drawable xDrawable, int type,
-               unsigned int width, unsigned int height,
-               const int *attrib_list, GLboolean size_in_attribs)
+               Drawable xDrawable, int type, const int *attrib_list)
 {
    struct glx_drawable *glxDraw = NULL;
    CARD32 *data;
@@ -520,13 +505,13 @@ CreateDrawable(Display *dpy, struct glx_config *config,
     * pixmap does on servers that bind one to the pbuffer XID.
     */
    if (type == GLX_PBUFFER_BIT && client_side_window) {
-      if (size_in_attribs) {
-         for (unsigned j = 0; j < i; j++) {
-            if (attrib_list[j * 2] == GLX_PBUFFER_WIDTH)
-               width = attrib_list[j * 2 + 1];
-            else if (attrib_list[j * 2] == GLX_PBUFFER_HEIGHT)
-               height = attrib_list[j * 2 + 1];
-         }
+      unsigned int width = 0, height = 0;
+
+      for (unsigned j = 0; j < i; j++) {
+         if (attrib_list[j * 2] == GLX_PBUFFER_WIDTH)
+            width = attrib_list[j * 2 + 1];
+         else if (attrib_list[j * 2] == GLX_PBUFFER_HEIGHT)
+            height = attrib_list[j * 2 + 1];
       }
       xid = XCreatePixmap(dpy, RootWindow(dpy, config->screen),
                           MAX2(width, 1), MAX2(height, 1),
@@ -542,10 +527,9 @@ CreateDrawable(Display *dpy, struct glx_config *config,
 
    if (type == GLX_PBUFFER_BIT) {
       xGLXCreatePbufferReq *req;
-      unsigned int extra = (size_in_attribs) ? 0 : 2;
 
       xid = XAllocID(dpy);
-      GetReqExtra(GLXCreatePbuffer, (8 * (i + extra)), req);
+      GetReqExtra(GLXCreatePbuffer, 8 * i, req);
       data = (CARD32 *) (req + 1);
 
       req->reqType = opcode;
@@ -553,15 +537,7 @@ CreateDrawable(Display *dpy, struct glx_config *config,
       req->screen = config->screen;
       req->fbconfig = config->fbconfigID;
       req->pbuffer = xid;
-      req->numAttribs = i + extra;
-
-      if (!size_in_attribs) {
-         data[(2 * i) + 0] = GLX_PBUFFER_WIDTH;
-         data[(2 * i) + 1] = width;
-         data[(2 * i) + 2] = GLX_PBUFFER_HEIGHT;
-         data[(2 * i) + 3] = height;
-         data += 4;
-      }
+      req->numAttribs = i;
 
       destroyCode = X_GLXDestroyPbuffer;
    } else if (type == GLX_WINDOW_BIT && client_side_window) {
@@ -656,10 +632,43 @@ glXCreateGLXPbufferSGIX(Display * dpy, GLXFBConfigSGIX config,
                         unsigned int width, unsigned int height,
                         int *attrib_list)
 {
-   return (GLXPbufferSGIX) CreateDrawable(dpy, (struct glx_config *) config,
-                                          None, GLX_PBUFFER_BIT,
-                                          width, height,
-                                          attrib_list, GL_FALSE);
+   struct glx_config *cfg = (struct glx_config *) config;
+   struct glx_screen *psc;
+   size_t num_pairs = 0;
+   GLXPbuffer pbuffer;
+   int *attribs;
+
+   if (cfg == NULL)
+      return None;
+
+   psc = GetGLXScreenConfigs(dpy, cfg->screen);
+   if (psc == NULL)
+      return None;
+
+   if (attrib_list) {
+      while (attrib_list[num_pairs * 2] != None)
+         num_pairs++;
+   }
+
+   /* SGIX attribute tokens match GLX 1.3. Append width and height last so
+    * they override any size entries in attrib_list.
+    */
+   attribs = malloc((2 * num_pairs + 5) * sizeof(*attribs));
+   if (attribs == NULL)
+      return None;
+
+   if (num_pairs)
+      memcpy(attribs, attrib_list, num_pairs * 2 * sizeof(*attribs));
+   attribs[2 * num_pairs] = GLX_PBUFFER_WIDTH;
+   attribs[2 * num_pairs + 1] = width;
+   attribs[2 * num_pairs + 2] = GLX_PBUFFER_HEIGHT;
+   attribs[2 * num_pairs + 3] = height;
+   attribs[2 * num_pairs + 4] = None;
+
+   pbuffer = psc->drawable_vtable->create_pbuffer(dpy, (GLXFBConfig) config, attribs);
+   free(attribs);
+
+   return (GLXPbufferSGIX) pbuffer;
 }
 
 
@@ -686,8 +695,7 @@ GLXPbuffer
 __glXCreatePbuffer(Display * dpy, GLXFBConfig config, const int *attrib_list)
 {
    return (GLXPbuffer) CreateDrawable(dpy, (struct glx_config *) config,
-                                      None, GLX_PBUFFER_BIT,
-                                      0, 0, attrib_list, GL_TRUE);
+                                      None, GLX_PBUFFER_BIT, attrib_list);
 }
 
 
@@ -697,7 +705,7 @@ __glXCreatePbuffer(Display * dpy, GLXFBConfig config, const int *attrib_list)
 _GLX_PUBLIC void
 glXDestroyPbuffer(Display * dpy, GLXPbuffer pbuf)
 {
-   any_screen(dpy)->drawable_vtable->destroy_pbuffer(dpy, pbuf);
+   __glXAnyScreen(dpy)->drawable_vtable->destroy_pbuffer(dpy, pbuf);
 }
 
 void
@@ -714,10 +722,9 @@ _GLX_PUBLIC void
 glXQueryDrawable(Display * dpy, GLXDrawable drawable,
                  int attribute, unsigned int *value)
 {
-   any_screen(dpy)->drawable_vtable->query_drawable(dpy, drawable, attribute, value);
+   __glXAnyScreen(dpy)->drawable_vtable->query_drawable(dpy, drawable, attribute, value);
 }
 
-#ifndef GLX_USE_APPLEGL
 /**
  * Query an attribute of a pbuffer.
  */
@@ -725,9 +732,11 @@ _GLX_PUBLIC void
 glXQueryGLXPbufferSGIX(Display * dpy, GLXPbufferSGIX drawable,
                        int attribute, unsigned int *value)
 {
-   __glXQueryDrawable(dpy, drawable, attribute, value);
+   struct glx_screen *psc = __glXAnyScreen(dpy);
+
+   if (psc)
+      psc->drawable_vtable->query_drawable(dpy, drawable, attribute, value);
 }
-#endif
 
 /**
  * Select the event mask for a drawable.
@@ -735,7 +744,7 @@ glXQueryGLXPbufferSGIX(Display * dpy, GLXPbufferSGIX drawable,
 _GLX_PUBLIC void
 glXSelectEvent(Display * dpy, GLXDrawable drawable, unsigned long mask)
 {
-   any_screen(dpy)->drawable_vtable->select_event(dpy, drawable, mask);
+   __glXAnyScreen(dpy)->drawable_vtable->select_event(dpy, drawable, mask);
 }
 
 void
@@ -756,7 +765,7 @@ __glXSelectEvent(Display * dpy, GLXDrawable drawable, unsigned long mask)
 _GLX_PUBLIC void
 glXGetSelectedEvent(Display * dpy, GLXDrawable drawable, unsigned long *mask)
 {
-   any_screen(dpy)->drawable_vtable->get_selected_event(dpy, drawable, mask);
+   __glXAnyScreen(dpy)->drawable_vtable->get_selected_event(dpy, drawable, mask);
 }
 
 void
@@ -797,8 +806,7 @@ __glXCreatePixmap(Display * dpy, GLXFBConfig config, Pixmap pixmap,
                   const int *attrib_list)
 {
    return CreateDrawable(dpy, (struct glx_config *) config,
-                         (Drawable) pixmap, GLX_PIXMAP_BIT,
-                         0, 0, attrib_list, GL_FALSE);
+                         (Drawable) pixmap, GLX_PIXMAP_BIT, attrib_list);
 }
 
 
@@ -824,15 +832,14 @@ __glXCreateWindow(Display * dpy, GLXFBConfig config, Window win,
                   const int *attrib_list)
 {
    return CreateDrawable(dpy, (struct glx_config *) config,
-                         (Drawable) win, GLX_WINDOW_BIT,
-                         0, 0, attrib_list, GL_FALSE);
+                         (Drawable) win, GLX_WINDOW_BIT, attrib_list);
 }
 
 
 _GLX_PUBLIC void
 glXDestroyPixmap(Display * dpy, GLXPixmap pixmap)
 {
-   any_screen(dpy)->drawable_vtable->destroy_pixmap(dpy, pixmap);
+   __glXAnyScreen(dpy)->drawable_vtable->destroy_pixmap(dpy, pixmap);
 }
 
 void
@@ -845,7 +852,7 @@ __glXDestroyPixmap(Display * dpy, GLXPixmap pixmap)
 _GLX_PUBLIC void
 glXDestroyWindow(Display * dpy, GLXWindow win)
 {
-   any_screen(dpy)->drawable_vtable->destroy_window(dpy, win);
+   __glXAnyScreen(dpy)->drawable_vtable->destroy_window(dpy, win);
 }
 
 void
@@ -889,7 +896,7 @@ __glXCreateGLXPixmap(Display * dpy, XVisualInfo * vis, Pixmap pixmap)
    GLXPixmap xid;
    CARD8 opcode;
 
-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)
+#if defined(GLX_DIRECT_RENDERING)
    struct glx_display *const priv = __glXInitialize(dpy);
 
    if (priv == NULL)
@@ -922,7 +929,7 @@ __glXCreateGLXPixmap(Display * dpy, XVisualInfo * vis, Pixmap pixmap)
       return None;
    }
 
-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)
+#if defined(GLX_DIRECT_RENDERING)
    do {
       /* FIXME: Maybe delay struct dri_drawable creation until the drawable
        * is actually bound to a context... */
@@ -949,7 +956,7 @@ __glXCreateGLXPixmap(Display * dpy, XVisualInfo * vis, Pixmap pixmap)
 _GLX_PUBLIC void
 glXDestroyGLXPixmap(Display * dpy, GLXPixmap glxpixmap)
 {
-   any_screen(dpy)->drawable_vtable->destroy_glx_pixmap(dpy, glxpixmap);
+   __glXAnyScreen(dpy)->drawable_vtable->destroy_glx_pixmap(dpy, glxpixmap);
 }
 
 void
@@ -978,4 +985,8 @@ const struct glx_drawable_vtable glx_protocol_drawable_vtable = {
    .query_drawable     = __glXQueryDrawable,
    .create_glx_pixmap  = __glXCreateGLXPixmap,
    .destroy_glx_pixmap = __glXDestroyGLXPixmap,
+   .swap_interval_ext  = __glXSwapIntervalEXT,
+   .copy_sub_buffer    = __glXCopySubBufferMESA,
+   .bind_tex_image     = __glXBindTexImageEXT,
+   .release_tex_image  = __glXReleaseTexImageEXT,
 };

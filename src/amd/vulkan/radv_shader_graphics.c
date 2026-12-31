@@ -13,12 +13,14 @@
 #include "nir/nir_xfb_info.h"
 #include "nir/radv_nir.h"
 #include "tools/radv_debug_hang.h"
+#include "tools/radv_sqtt.h"
 #include "util/os_time.h"
 #include "radv_aco_shader_info.h"
 #include "radv_device.h"
 #include "radv_formats.h"
 #include "radv_instance.h"
 #include "radv_physical_device.h"
+#include "radv_pipeline_cache.h"
 #include "radv_shader.h"
 #include "radv_shader_args.h"
 #include "vk_graphics_state.h"
@@ -711,10 +713,15 @@ radv_shader_combine_cfg_vs_tcs(const struct radv_device *device, const struct ra
    if (rsrc1_out) {
       uint32_t rsrc1 = vs->config.rsrc1;
 
-      if (G_00B848_VGPRS(tcs->config.rsrc1) > G_00B848_VGPRS(rsrc1))
-         rsrc1 = (rsrc1 & C_00B848_VGPRS) | (tcs->config.rsrc1 & ~C_00B848_VGPRS);
-      if (G_00B228_SGPRS(tcs->config.rsrc1) > G_00B228_SGPRS(rsrc1))
-         rsrc1 = (rsrc1 & C_00B228_SGPRS) | (tcs->config.rsrc1 & ~C_00B228_SGPRS);
+      if (pdev->info.gfx_level >= GFX13) {
+         if (G_00B848_VGPRS_GFX13(tcs->config.rsrc1) > G_00B848_VGPRS_GFX13(rsrc1))
+            rsrc1 = (rsrc1 & C_00B848_VGPRS_GFX13) | (tcs->config.rsrc1 & ~C_00B848_VGPRS_GFX13);
+      } else {
+         if (G_00B848_VGPRS_GFX6(tcs->config.rsrc1) > G_00B848_VGPRS_GFX6(rsrc1))
+            rsrc1 = (rsrc1 & C_00B848_VGPRS_GFX6) | (tcs->config.rsrc1 & ~C_00B848_VGPRS_GFX6);
+         if (G_00B228_SGPRS(tcs->config.rsrc1) > G_00B228_SGPRS(rsrc1))
+            rsrc1 = (rsrc1 & C_00B228_SGPRS) | (tcs->config.rsrc1 & ~C_00B228_SGPRS);
+      }
       if (G_00B428_LS_VGPR_COMP_CNT(tcs->config.rsrc1) > G_00B428_LS_VGPR_COMP_CNT(rsrc1))
          rsrc1 = (rsrc1 & C_00B428_LS_VGPR_COMP_CNT) | (tcs->config.rsrc1 & ~C_00B428_LS_VGPR_COMP_CNT);
 
@@ -745,10 +752,15 @@ radv_shader_combine_cfg_vs_gs(const struct radv_device *device, const struct rad
    if (rsrc1_out) {
       uint32_t rsrc1 = vs->config.rsrc1;
 
-      if (G_00B848_VGPRS(gs->config.rsrc1) > G_00B848_VGPRS(rsrc1))
-         rsrc1 = (rsrc1 & C_00B848_VGPRS) | (gs->config.rsrc1 & ~C_00B848_VGPRS);
-      if (G_00B228_SGPRS(gs->config.rsrc1) > G_00B228_SGPRS(rsrc1))
-         rsrc1 = (rsrc1 & C_00B228_SGPRS) | (gs->config.rsrc1 & ~C_00B228_SGPRS);
+      if (pdev->info.gfx_level >= GFX13) {
+         if (G_00B848_VGPRS_GFX13(gs->config.rsrc1) > G_00B848_VGPRS_GFX13(rsrc1))
+            rsrc1 = (rsrc1 & C_00B848_VGPRS_GFX13) | (gs->config.rsrc1 & ~C_00B848_VGPRS_GFX13);
+      } else {
+         if (G_00B848_VGPRS_GFX6(gs->config.rsrc1) > G_00B848_VGPRS_GFX6(rsrc1))
+            rsrc1 = (rsrc1 & C_00B848_VGPRS_GFX6) | (gs->config.rsrc1 & ~C_00B848_VGPRS_GFX6);
+         if (G_00B228_SGPRS(gs->config.rsrc1) > G_00B228_SGPRS(rsrc1))
+            rsrc1 = (rsrc1 & C_00B228_SGPRS) | (gs->config.rsrc1 & ~C_00B228_SGPRS);
+      }
       if (G_00B228_GS_VGPR_COMP_CNT(gs->config.rsrc1) > G_00B228_GS_VGPR_COMP_CNT(rsrc1))
          rsrc1 = (rsrc1 & C_00B228_GS_VGPR_COMP_CNT) | (gs->config.rsrc1 & ~C_00B228_GS_VGPR_COMP_CNT);
 
@@ -799,9 +811,10 @@ radv_shader_combine_cfg_tes_gs(const struct radv_device *device, const struct ra
 }
 
 unsigned
-radv_compute_spi_ps_input(enum amd_gfx_level gfx_level, const struct radv_graphics_state_key *gfx_state,
-                          const struct radv_shader_info *info)
+radv_compute_spi_ps_input(const struct radv_compiler_info *compiler_info,
+                          const struct radv_graphics_state_key *gfx_state, const struct radv_shader_info *info)
 {
+   enum amd_gfx_level gfx_level = compiler_info->ac->gfx_level;
    unsigned spi_ps_input;
 
    spi_ps_input = S_0286CC_PERSP_CENTER_ENA(info->ps.reads_persp_center) |
@@ -827,7 +840,8 @@ radv_compute_spi_ps_input(enum amd_gfx_level gfx_level, const struct radv_graphi
       }
    }
 
-   if (info->ps.reads_sample_id || info->ps.reads_frag_shading_rate || info->ps.reads_layer) {
+   if (info->ps.reads_sample_id || info->ps.reads_frag_shading_rate || info->ps.reads_layer ||
+       (!gfx_state->has_vrs_ds_export_bug && info->ps.reads_fully_covered)) {
       spi_ps_input |= S_0286CC_ANCILLARY_ENA(1);
    }
 
@@ -1181,13 +1195,13 @@ radv_graphics_shaders_link_varyings(struct radv_shader_stage *stages, enum amd_g
 
       /* Run algebraic optimizations on shaders that changed. */
       if (p & nir_progress_producer) {
-         radv_optimize_nir_algebraic(producer, false, false, gfx_level);
+         radv_optimize_nir_algebraic_early(producer);
          NIR_PASS(_, producer, nir_opt_undef);
 
          highest_changed_producer = i;
       }
       if (p & nir_progress_consumer) {
-         radv_optimize_nir_algebraic(consumer, false, false, gfx_level);
+         radv_optimize_nir_algebraic_early(consumer);
          NIR_PASS(_, consumer, nir_opt_undef);
       }
    }
@@ -1209,11 +1223,11 @@ radv_graphics_shaders_link_varyings(struct radv_shader_stage *stages, enum amd_g
 
       /* Run algebraic optimizations on shaders that changed. */
       if (p & nir_progress_producer) {
-         radv_optimize_nir_algebraic(producer, true, false, gfx_level);
+         radv_optimize_nir_algebraic_early(producer);
          NIR_PASS(_, producer, nir_opt_undef);
       }
       if (p & nir_progress_consumer) {
-         radv_optimize_nir_algebraic(consumer, true, false, gfx_level);
+         radv_optimize_nir_algebraic_early(consumer);
          NIR_PASS(_, consumer, nir_opt_undef);
       }
    }
@@ -1834,6 +1848,29 @@ radv_get_num_raster_vertices_per_prim(enum amd_gfx_level gfx_level, const struct
 }
 
 void
+radv_graphics_state_key_init(const struct radv_compiler_info *compiler_info, struct radv_graphics_state_key *key)
+{
+   memset(key, 0, sizeof(*key));
+
+   key->vrs_may_be_enabled = compiler_info->ac->gfx_level >= GFX10_3;
+   key->adjust_frag_coord_z = compiler_info->ac->has_vrs_frag_pos_z_bug;
+   key->has_vrs_ds_export_bug = compiler_info->ac->has_vrs_ds_export_bug;
+
+   /* Assume everything is unknown or dynammic by default. */
+   key->vs.has_prolog = true;
+   key->ps.color_outputs_need_epilog = true;
+   key->ps.depth_output_needs_epilog = true;
+   key->ps.stencil_output_needs_epilog = true;
+   key->ps.sample_mask_output_needs_epilog = true;
+   key->dynamic_rasterization_samples = true;
+   key->dynamic_provoking_vtx_mode = true;
+   key->smooth_lines_may_be_enabled = true;
+   key->custom_sample_locs_may_be_enabled = true;
+   key->rs.polygon_mode_unknown = true;
+   key->ms.alpha_to_coverage_unknown = true;
+}
+
+void
 radv_graphics_shaders_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *stages,
                                    bool is_internal)
 {
@@ -1851,7 +1888,7 @@ radv_graphics_shaders_spirv_to_nir(const struct radv_compiler_info *compiler_inf
    }
 }
 
-void
+static void
 radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *stages,
                               const struct radv_graphics_state_key *gfx_state, bool noop_fs,
                               struct radv_shader_debug_info *debug, struct radv_shader_binary **binaries,
@@ -1986,7 +2023,7 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
 
       const bool vrs_may_be_enabled =
          gfx_state->vrs_may_be_enabled &&
-         !radv_force_disable_vrs(compiler_info->ac->gfx_level, stages[MESA_SHADER_FRAGMENT].nir, gfx_state);
+         !radv_force_disable_vrs(compiler_info, stages[MESA_SHADER_FRAGMENT].nir, gfx_state);
       const bool max_sample_shading =
          gfx_state->ms.max_sample_shading_enable || stages[MESA_SHADER_FRAGMENT].nir->info.fs.uses_sample_shading;
 
@@ -2049,7 +2086,8 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
       } else if (gfx_state->ms.sample_shading_enable) {
          lower_sample_mask_in_options.behavior = ac_nir_lower_samplemask_sample_shading_partial;
          lower_sample_mask_in_options.ps_iter_samples = gfx_state->ms.ps_iter_samples;
-      } else if (!gfx_state->dynamic_rasterization_samples && gfx_state->ms.rasterization_samples == 0) {
+      } else if (!vrs_may_be_enabled && !gfx_state->dynamic_rasterization_samples &&
+                 gfx_state->ms.rasterization_samples == 0) {
          lower_sample_mask_in_options.behavior = ac_nir_lower_samplemask_1sample_no_vrs;
       } else {
          lower_sample_mask_in_options.behavior = ac_nir_lower_samplemask_unknown_states_no_sample_shading;
@@ -2206,6 +2244,34 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
                                     gs_copy_binary);
 }
 
+void
+radv_graphics_shaders_create(struct radv_device *device, struct vk_pipeline_cache *cache,
+                             struct radv_shader_stage *stages, const struct radv_graphics_state_key *gfx_state,
+                             bool skip_cache, bool noop_fs, struct radv_shader **shaders,
+                             struct radv_shader **gs_copy_shader)
+{
+   struct radv_shader_binary *binaries[MESA_VULKAN_SHADER_STAGES] = {NULL};
+   struct radv_shader_debug_info debug[MESA_VULKAN_SHADER_STAGES] = {0};
+   struct radv_shader_binary *gs_copy_binary = NULL;
+   struct radv_shader_debug_info gs_copy_debug = {0};
+
+   radv_graphics_shaders_compile(&device->compiler_info, stages, gfx_state, noop_fs, debug, binaries, &gs_copy_debug,
+                                 &gs_copy_binary);
+
+   for (uint32_t i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+      if (!binaries[i])
+         continue;
+
+      shaders[i] = radv_shader_create(device, cache, binaries[i], skip_cache, &debug[i]);
+      free(binaries[i]);
+   }
+
+   if (gs_copy_binary) {
+      *gs_copy_shader = radv_shader_create(device, cache, gs_copy_binary, skip_cache, &gs_copy_debug);
+      free(gs_copy_binary);
+   }
+}
+
 struct radv_vgt_shader_key
 radv_get_vgt_shader_key(const struct radv_device *device, struct radv_shader **shaders,
                         const struct radv_shader *gs_copy_shader)
@@ -2252,7 +2318,7 @@ radv_get_vgt_shader_key(const struct radv_device *device, struct radv_shader **s
 
 bool
 radv_needs_null_export_workaround(const struct radv_device *device, const struct radv_shader *ps,
-                                  unsigned custom_blend_mode)
+                                  const struct radv_shader_part *ps_epilog, unsigned custom_blend_mode)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
    const enum amd_gfx_level gfx_level = pdev->info.gfx_level;
@@ -2283,9 +2349,13 @@ radv_needs_null_export_workaround(const struct radv_device *device, const struct
     * fbfetch Z/S reads via input attachments expect pre-depth values (late-Z) to be returned but
     * Z_ORDER has no effect without any exports.
     */
-   return (gfx_level <= GFX9 || ps->info.ps.can_discard || ps->info.ps.pops || ps->info.ps.uses_fbfetch_output ||
+   const uint32_t z_format = ps_epilog ? ps_epilog->spi_shader_z_format : ps->regs.ps.spi_shader_z_format;
+   const bool can_discard =
+      ps->info.ps.can_discard || (ps_epilog && ps_epilog->key.ps.lower_1bit_sample_mask_to_discard);
+
+   return (gfx_level <= GFX9 || can_discard || ps->info.ps.pops || ps->info.ps.uses_fbfetch_output ||
            (custom_blend_mode == V_028808_CB_DCC_DECOMPRESS_GFX11 && gfx_level >= GFX11)) &&
-          !radv_ps_writes_mrtz(&ps->info);
+          !z_format;
 }
 
 struct radv_shader_part *
@@ -2343,6 +2413,9 @@ radv_create_vs_prolog(struct radv_device *device, const struct radv_vs_prolog_ke
    prolog->key.vs = *key;
    prolog->nontrivial_divisors = key->nontrivial_divisors;
 
+   if (device->sqtt.bo)
+      radv_sqtt_register_shader_part(device, prolog, binary, stage.info.wave_size, MESA_SHADER_VERTEX);
+
    if (dump_shader) {
       fprintf(stderr, "Vertex prolog");
       fprintf(stderr, "\ndisasm:\n%s\n", prolog->disasm_string);
@@ -2372,7 +2445,7 @@ radv_create_ps_epilog(struct radv_device *device, const struct radv_ps_epilog_ke
 
    struct radv_shader_info info = {0};
    info.stage = MESA_SHADER_FRAGMENT;
-   info.wave_size = pdev->ps_wave_size;
+   info.wave_size = key->wave32 ? 32 : 64;
    info.workgroup_size = 64;
 
    radv_declare_ps_epilog_args(compiler_info, key, &args);
@@ -2407,6 +2480,9 @@ radv_create_ps_epilog(struct radv_device *device, const struct radv_ps_epilog_ke
       goto fail;
 
    epilog->key.ps = *key;
+
+   if (device->sqtt.bo)
+      radv_sqtt_register_shader_part(device, epilog, binary, info.wave_size, MESA_SHADER_FRAGMENT);
 
    if (dump_shader) {
       fprintf(stderr, "Fragment epilog");

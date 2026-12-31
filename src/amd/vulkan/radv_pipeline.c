@@ -110,13 +110,18 @@ radv_pipeline_get_shader_key(const struct radv_compiler_info *compiler_info,
 {
    mesa_shader_stage s = vk_to_mesa_shader_stage(stage->stage);
    struct vk_pipeline_robustness_state rs;
-   struct radv_shader_stage_key key = {0};
+   struct radv_shader_stage_key key;
 
-   key.keep_shader_arg_info = compiler_info->debug.keep_shader_info;
-   key.keep_statistic_info =
-      (flags & VK_PIPELINE_CREATE_2_CAPTURE_STATISTICS_BIT_KHR) || compiler_info->debug.capture_shader_stats;
-   key.keep_executable_info =
-      (flags & VK_PIPELINE_CREATE_2_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR) || compiler_info->debug.capture_shaders;
+   const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *const subgroup_size =
+      vk_find_struct_const(stage->pNext, PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO);
+
+   radv_shader_stage_key_init(compiler_info, subgroup_size ? subgroup_size->requiredSubgroupSize : 0, &key);
+
+   if (flags & VK_PIPELINE_CREATE_2_CAPTURE_STATISTICS_BIT_KHR)
+      key.keep_statistic_info = 1;
+
+   if (flags & VK_PIPELINE_CREATE_2_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR)
+      key.keep_executable_info = 1;
 
    if (flags & VK_PIPELINE_CREATE_2_DISABLE_OPTIMIZATION_BIT)
       key.optimisations_disabled = 1;
@@ -142,18 +147,6 @@ radv_pipeline_get_shader_key(const struct radv_compiler_info *compiler_info,
    vk_pipeline_robustness_state_fill(&compiler_info->device_robustness_state, &rs, pNext, stage->pNext);
 
    radv_set_stage_key_robustness(&rs, s, &key);
-
-   const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *const subgroup_size =
-      vk_find_struct_const(stage->pNext, PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO);
-
-   if (subgroup_size) {
-      if (subgroup_size->requiredSubgroupSize == 32)
-         key.subgroup_required_size = RADV_REQUIRED_WAVE32;
-      else if (subgroup_size->requiredSubgroupSize == 64)
-         key.subgroup_required_size = RADV_REQUIRED_WAVE64;
-      else
-         UNREACHABLE("Unsupported required subgroup size.");
-   }
 
    if (stage->flags & VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT) {
       key.subgroup_require_full = 1;
@@ -201,14 +194,7 @@ radv_pipeline_stage_init(VkPipelineCreateFlags2 pipeline_flags, const VkPipeline
    if (sinfo->module == VK_NULL_HANDLE && !minfo && !iinfo)
       return;
 
-   memset(out_stage, 0, sizeof(*out_stage));
-
-   out_stage->stage = vk_to_mesa_shader_stage(sinfo->stage);
-   out_stage->next_stage = MESA_SHADER_NONE;
-   out_stage->entrypoint = sinfo->pName;
-   out_stage->spec_info = sinfo->pSpecializationInfo;
-   out_stage->feedback.flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
-   out_stage->key = *stage_key;
+   radv_shader_stage_init(sinfo->stage, sinfo->pName, sinfo->pSpecializationInfo, sinfo->pNext, stage_key, out_stage);
 
    if (sinfo->module != VK_NULL_HANDLE) {
       struct vk_shader_module *module = vk_shader_module_from_handle(sinfo->module);
@@ -224,19 +210,16 @@ radv_pipeline_stage_init(VkPipelineCreateFlags2 pipeline_flags, const VkPipeline
       out_stage->spirv.size = minfo->codeSize;
    }
 
-   const VkShaderDescriptorSetAndBindingMappingInfoEXT *mapping =
-      vk_find_struct_const(sinfo->pNext, SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT);
-   out_stage->layout.mapping = mapping;
-
    radv_shader_layout_init(pipeline_layout, out_stage->stage, &out_stage->layout);
 
    vk_pipeline_hash_shader_stage(pipeline_flags, sinfo, NULL, out_stage->shader_blake3);
 }
 
 void
-radv_pipeline_stage_finish(struct radv_shader_stage *stage)
+radv_shader_stage_finish(struct radv_shader_stage *stage)
 {
    ralloc_free(stage->nir);
+   stage->nir = NULL;
 }
 
 void
@@ -808,6 +791,56 @@ vk_shader_module_finish(void *_module)
    vk_object_base_finish(&module->base);
 }
 
+static VkSamplerCreateInfo *
+radv_copy_sampler_create_info(const VkSamplerCreateInfo *sampler, void *mem_ctx)
+{
+   VkSamplerCreateInfo *new_sampler;
+
+   new_sampler = ralloc_size(mem_ctx, sizeof(VkSamplerCreateInfo));
+   if (!new_sampler)
+      return NULL;
+
+   memcpy(new_sampler, sampler, sizeof(*sampler));
+   new_sampler->pNext = NULL;
+
+   vk_foreach_struct_const (sType, ext, sampler->pNext) {
+      size_t size = 0;
+
+      switch (sType) {
+      case VK_STRUCTURE_TYPE_SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT:
+         size = sizeof(VkSamplerBorderColorComponentMappingCreateInfoEXT);
+         break;
+      case VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT:
+         size = sizeof(VkSamplerCustomBorderColorCreateInfoEXT);
+         break;
+      case VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO:
+         size = sizeof(VkSamplerReductionModeCreateInfo);
+         break;
+      case VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO:
+         size = sizeof(VkSamplerYcbcrConversionInfo);
+         break;
+      case VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT:
+         size = sizeof(VkSamplerCustomBorderColorIndexCreateInfoEXT);
+         break;
+      default:
+         break;
+      }
+
+      if (!size)
+         continue;
+
+      VkBaseOutStructure *new_ext = ralloc_size(mem_ctx, size);
+      if (!new_ext)
+         return NULL;
+
+      memcpy(new_ext, ext, size);
+      new_ext->pNext = (VkBaseOutStructure *)new_sampler->pNext;
+      new_sampler->pNext = new_ext;
+   }
+
+   return new_sampler;
+}
+
 VkShaderDescriptorSetAndBindingMappingInfoEXT *
 radv_copy_descriptor_heap_mapping_info(const VkShaderDescriptorSetAndBindingMappingInfoEXT *mapping, void *mem_ctx)
 {
@@ -825,7 +858,41 @@ radv_copy_descriptor_heap_mapping_info(const VkShaderDescriptorSetAndBindingMapp
    if (!new_mapping->pMappings)
       return NULL;
 
-   memcpy((void *)new_mapping->pMappings, mapping->pMappings, mappings_size);
+   VkDescriptorSetAndBindingMappingEXT *new_mappings = (void *)new_mapping->pMappings;
+
+   memcpy(new_mappings, mapping->pMappings, mappings_size);
+
+   for (uint32_t i = 0; i < mapping->mappingCount; i++) {
+#define COPY_EMBEDDED_SAMPLER(field)                                                                                   \
+   if (new_mappings[i].sourceData.field.pEmbeddedSampler) {                                                            \
+      new_mappings[i].sourceData.field.pEmbeddedSampler =                                                              \
+         radv_copy_sampler_create_info(new_mappings[i].sourceData.field.pEmbeddedSampler, mem_ctx);                    \
+      if (!new_mappings[i].sourceData.field.pEmbeddedSampler)                                                          \
+         return NULL;                                                                                                  \
+   }
+
+      switch (new_mappings[i].source) {
+      case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT:
+         COPY_EMBEDDED_SAMPLER(constantOffset);
+         break;
+      case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT:
+         COPY_EMBEDDED_SAMPLER(pushIndex);
+         break;
+      case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_INDIRECT_INDEX_EXT:
+         COPY_EMBEDDED_SAMPLER(indirectIndex);
+         break;
+      case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_INDIRECT_INDEX_ARRAY_EXT:
+         COPY_EMBEDDED_SAMPLER(indirectIndexArray);
+         break;
+      case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_SHADER_RECORD_INDEX_EXT:
+         COPY_EMBEDDED_SAMPLER(shaderRecordIndex);
+         break;
+      default:
+         break;
+      }
+
+#undef COPY_EMBEDDED_SAMPLER
+   }
 
    return new_mapping;
 }

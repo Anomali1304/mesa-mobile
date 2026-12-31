@@ -13,10 +13,8 @@
 #include "radeon_compiler_util.h"
 #include "radeon_dataflow.h"
 #include "radeon_program.h"
-#include "radeon_program_alu.h"
 #include "radeon_regalloc.h"
 #include "radeon_remove_constants.h"
-#include "radeon_swizzle.h"
 
 #include "util/compiler.h"
 
@@ -89,12 +87,7 @@ t_src_conflict(struct rc_src_register a, struct rc_src_register b)
    if (aclass == PVS_SRC_REG_TEMPORARY)
       return 0;
 
-   if (a.RelAddr || b.RelAddr)
-      return 1;
-   if (a.Index != b.Index)
-      return 1;
-
-   return 0;
+   return a.RelAddr != b.RelAddr || a.Index != b.Index;
 }
 
 static inline uint32_t
@@ -351,7 +344,7 @@ pad_vertex_program_instructions(struct radeon_compiler *c)
 }
 
 static void
-translate_vertex_program(struct radeon_compiler *c, void *user)
+translate_vertex_program(struct radeon_compiler *c)
 {
    struct r300_vertex_program_compiler *compiler = (struct r300_vertex_program_compiler *)c;
    struct rc_instruction *rci;
@@ -632,7 +625,7 @@ get_reg(struct radeon_compiler *c, struct temporary_allocation *ta, bool *hwtemp
 }
 
 static void
-allocate_temporary_registers(struct radeon_compiler *c, void *user)
+allocate_temporary_registers(struct radeon_compiler *c)
 {
    unsigned int node_count, node_index;
    struct ra_class **node_classes;
@@ -695,8 +688,8 @@ allocate_temporary_registers(struct radeon_compiler *c, void *user)
  * Vertex engine cannot read two inputs or two constants at the same time.
  * Introduce intermediate MOVs to temporary registers to account for this.
  */
-static int
-transform_source_conflicts(struct radeon_compiler *c, struct rc_instruction *inst, void *unused)
+static void
+resolve_instruction_source_conflicts(struct radeon_compiler *c, struct rc_instruction *inst)
 {
    const struct rc_opcode_info *opcode = rc_get_opcode_info(inst->U.I.Opcode);
 
@@ -736,22 +729,15 @@ transform_source_conflicts(struct radeon_compiler *c, struct rc_instruction *ins
          inst->U.I.SrcReg[1].RelAddr = false;
       }
    }
-
-   return 1;
 }
 
-static int
-swizzle_is_native(rc_opcode opcode, struct rc_src_register reg)
+static void
+resolve_source_conflicts(struct radeon_compiler *c)
 {
-   (void)opcode;
-   (void)reg;
-
-   return 1;
+   struct rc_instruction *end = &c->Program.Instructions;
+   for (struct rc_instruction *inst = end->Next; inst != end; inst = inst->Next)
+      resolve_instruction_source_conflicts(c, inst);
 }
-
-const struct rc_swizzle_caps r300_vertprog_swizzle_caps = {
-   .IsNative = &swizzle_is_native, .Split = NULL /* should never be called */
-};
 
 void
 r3xx_compile_vertex_program(struct r300_vertex_program_compiler *c)
@@ -760,38 +746,27 @@ r3xx_compile_vertex_program(struct r300_vertex_program_compiler *c)
    int opt = !c->Base.disable_optimizations;
    bool debug = c->Base.Debug & RC_DBG_LOG;
 
-   /* Lists of instruction transformations. */
-   struct radeon_program_transformation alu_rewrite[] = {{&r300_transform_vertex_alu, NULL},
-                                                         {NULL, NULL}};
-
-   struct radeon_program_transformation resolve_src_conflicts[] = {
-      {&transform_source_conflicts, NULL},
-      {NULL, NULL}};
-
    /* List of compiler passes. */
-   struct radeon_compiler_pass vs_list[] = {
+   const struct radeon_compiler_pass vs_list[] = {
       /* clang-format off */
-      /* NAME                        DUMP PREDICATE FUNCTION                      PARAM */
-      {"native rewrite",             1,   1,        rc_local_transform,           alu_rewrite},
-      {"unused channels",            1,   opt,      rc_mark_unused_channels,      NULL},
-      {"dataflow optimize",          1,   opt,      rc_optimize,                  NULL},
-      {"dead constants",             1,   1,        rc_remove_unused_constants,   &c->code->constants_remap_table},
+      /* NAME                        DUMP PREDICATE FUNCTION */
+      {"unused channels",            1,   opt,      rc_mark_unused_channels},
+      {"dataflow optimize",          1,   opt,      rc_optimize},
+      {"dead constants",             1,   1,        rc_remove_unused_constants},
       /* This pass must be done after optimizations. */
-      {"source conflict resolve",    1,   1,        rc_local_transform,           resolve_src_conflicts},
-      {"register allocation",        1,   opt,      allocate_temporary_registers, NULL},
-      {"lower control flow opcodes", 1,   is_r500,  rc_vert_fc,                   NULL},
-      {"final code validation",      0,   1,        rc_validate_final_shader,     NULL},
-      {"machine code generation",    0,   1,        translate_vertex_program,     NULL},
-      {"dump machine code",          0,   debug,    r300_vertex_program_dump,     NULL},
-      {NULL,                         0,   0,        NULL, NULL}};
+      {"source conflict resolve",    1,   1,        resolve_source_conflicts},
+      {"register allocation",        1,   opt,      allocate_temporary_registers},
+      {"lower control flow opcodes", 1,   is_r500,  rc_vert_fc},
+      {"final code validation",      0,   1,        rc_validate_final_shader},
+      {"machine code generation",    0,   1,        translate_vertex_program},
+      {"dump machine code",          0,   debug,    r300_vertex_program_dump},
+      {NULL,                         0,   0,        NULL}};
    /* clang-format on */
 
    c->Base.type = RC_VERTEX_PROGRAM;
-   c->Base.SwizzleCaps = &r300_vertprog_swizzle_caps;
 
    rc_run_compiler(&c->Base, vs_list);
 
    c->code->InputsRead = c->Base.Program.InputsRead;
    c->code->OutputsWritten = c->Base.Program.OutputsWritten;
-   rc_constants_copy(&c->code->constants, &c->Base.Program.Constants);
 }

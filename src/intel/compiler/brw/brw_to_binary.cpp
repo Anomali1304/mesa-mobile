@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "brw_eu.h"
+#include "brw_rt.h"
 #include "brw_shader.h"
 #include "brw_cfg.h"
 #include "common/intel_common.h"
@@ -44,7 +45,7 @@ public:
    int generate_code(const brw_shader &s,
                      struct genisa_stats *stats);
    void add_const_data(void *data, unsigned size);
-   void add_resume_sbt(unsigned num_resume_shaders, uint64_t *sbt);
+   void add_resume_sbt(unsigned num_resume_shaders, uint64_t *sbt, bool efficient_64bit);
    const unsigned *get_assembly();
 
 private:
@@ -469,7 +470,8 @@ brw_generator::generate_mov_indirect(brw_inst *inst,
                                      struct brw_reg reg,
                                      struct brw_reg indirect_byte_offset)
 {
-   assert(indirect_byte_offset.type == BRW_TYPE_UD);
+   assert(indirect_byte_offset.type == BRW_TYPE_UD ||
+          indirect_byte_offset.type == BRW_TYPE_UW);
    assert(indirect_byte_offset.file == FIXED_GRF);
    assert(!reg.abs && !reg.negate);
    assert(brw_type_is_uint(reg.type));
@@ -505,10 +507,12 @@ brw_generator::generate_mov_indirect(brw_inst *inst,
       /* The destination stride of an instruction (in bytes) must be greater
        * than or equal to the size of the rest of the instruction.  Since the
        * address register is of type UW, we can't use a D-type instruction.
-       * In order to get around this, re retype to UW and use a stride.
+       * In order to get around this, retype to UW and use a stride.
        */
-      indirect_byte_offset =
-         retype(spread(indirect_byte_offset, 2), BRW_TYPE_UW);
+      if (brw_type_size_bytes(indirect_byte_offset.type) == 4) {
+         indirect_byte_offset =
+            retype(spread(indirect_byte_offset, 2), BRW_TYPE_UW);
+      }
 
       /* There are a number of reasons why we don't use the base offset here.
        * One reason is that the field is only 9 bits which means we can only
@@ -2458,7 +2462,7 @@ brw_generator::add_const_data(void *data, unsigned size)
 }
 
 void
-brw_generator::add_resume_sbt(unsigned num_resume_shaders, uint64_t *sbt)
+brw_generator::add_resume_sbt(unsigned num_resume_shaders, uint64_t *sbt, bool efficient_64bit)
 {
    assert(brw_shader_stage_is_bindless(stage));
    if (num_resume_shaders > 0) {
@@ -2473,6 +2477,14 @@ brw_generator::add_resume_sbt(unsigned num_resume_shaders, uint64_t *sbt)
             .offset = (uint32_t)offset,
             .delta = (uint32_t)sbt[i],
          });
+         if (efficient_64bit) {
+            append_reloc({
+               .id = BRW_SHADER_RELOC_INSTRUCTION_BASE_ADDR_HIGH,
+               .type = INTEL_SHADER_RELOC_TYPE_U32,
+               .offset = (uint32_t)offset + 4,
+               .delta = 0,
+            });
+         }
       }
    }
 }
@@ -2724,6 +2736,7 @@ brw_to_binary(const brw_to_binary_params *p)
       assert(brw_shader_stage_is_bindless(stage));
       assert(p->resume_shaders != NULL);
 
+      const bool efficient_64bit = first_shader->key->use_efficient_64bit;
       uint64_t *resume_sbt = ralloc_array(p->params->mem_ctx,
                                           uint64_t, p->num_resume_shaders);
       for (unsigned i = 0; i < p->num_resume_shaders; i++) {
@@ -2735,12 +2748,18 @@ brw_to_binary(const brw_to_binary_params *p)
          brw_to_binary_emit_shader(g, p, shader, NULL, suffix);
          assert(shader->start_offset > 0);
 
-         resume_sbt[i] = brw_bsr(p->compiler->devinfo, shader->start_offset,
-                                 shader->dispatch_width, 0,
-                                 shader->info.grf_used);
+         if (efficient_64bit) {
+            resume_sbt[i] = brw_rt_pack_ksp64(
+               shader->start_offset, shader->dispatch_width,
+               intel_register_blocks(p->compiler->devinfo, shader->info.grf_used));
+         } else {
+            resume_sbt[i] = brw_bsr(p->compiler->devinfo, shader->start_offset,
+                                    shader->dispatch_width, 0,
+                                    shader->info.grf_used);
+         }
       }
 
-      g.add_resume_sbt(p->num_resume_shaders, resume_sbt);
+      g.add_resume_sbt(p->num_resume_shaders, resume_sbt, efficient_64bit);
    }
 
    const nir_shader *nir = p->params->nir;
@@ -2767,6 +2786,7 @@ brw_to_binary(const brw_to_binary_params *p)
    assert(first_shader != NULL);
    assert(first_shader->info.stage == stage);
    bin->info = first_shader->info;
+   bin->info.simd_override = p->params->simd_override;
    for (unsigned i = 0; i < BRW_TO_BINARY_MAX_SHADERS; i++) {
       brw_shader *shader = p->shaders[i];
       if (shader == NULL)

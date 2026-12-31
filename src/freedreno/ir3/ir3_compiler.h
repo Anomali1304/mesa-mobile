@@ -173,11 +173,11 @@ struct ir3_compiler {
    /* The byte increment of MEMSIZEPERITEM, the private memory per-fiber allocation. */
    uint32_t pvtmem_per_fiber_align;
 
+   /* The maximum pvtmem size: */
+   uint32_t max_pvtmem_size;
+
    /* Whether clip+cull distances are supported */
    bool has_clip_cull;
-
-   /* Whether private memory is supported */
-   bool has_pvtmem;
 
    /* Whether SSBOs have descriptors for sampling with ISAM */
    bool has_isam_ssbo;

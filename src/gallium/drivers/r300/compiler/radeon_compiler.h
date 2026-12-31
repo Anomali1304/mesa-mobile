@@ -20,8 +20,6 @@
 #define RC_MATH_IEEE 0x01
 #define RC_MATH_FF   0x02
 
-struct rc_swizzle_caps;
-
 enum rc_program_type { RC_VERTEX_PROGRAM,
                        RC_FRAGMENT_PROGRAM,
                        RC_NUM_PROGRAM_TYPES };
@@ -35,25 +33,26 @@ enum rc_program_type { RC_VERTEX_PROGRAM,
  * \warning Array, Size, Reserved have to be lvalues and may be evaluated
  * several times.
  */
-#define rc_array_reserve(pool, type, array, size, reserved, num)           \
-   do {                                                                    \
-      unsigned int _num = (num);                                           \
-      if ((size) + _num > (reserved)) {                                    \
-         unsigned int newreserve = (reserved) * 2;                         \
-         type *newarray;                                                   \
-         if (newreserve < _num)                                            \
-            newreserve = 4 * _num; /* arbitrary heuristic */               \
-         newarray = linear_alloc_array((pool), type, newreserve);          \
-         if (size)                                                         \
-            memcpy(newarray, (array), (size) * sizeof(type));              \
-         (array) = newarray;                                               \
-         (reserved) = newreserve;                                          \
-      }                                                                    \
+#define rc_array_reserve(pool, type, array, size, reserved, num)  \
+   do {                                                           \
+      unsigned int _num = (num);                                  \
+      if ((size) + _num > (reserved)) {                           \
+         unsigned int newreserve = (reserved) * 2;                \
+         type *newarray;                                          \
+         if (newreserve < _num)                                   \
+            newreserve = 4 * _num; /* arbitrary heuristic */      \
+         newarray = linear_alloc_array((pool), type, newreserve); \
+         if (size)                                                \
+            memcpy(newarray, (array), (size) * sizeof(type));     \
+         (array) = newarray;                                      \
+         (reserved) = newreserve;                                 \
+      }                                                           \
    } while (0)
 
 struct radeon_compiler {
    linear_ctx *Pool;
    struct rc_program Program;
+   struct const_remap *constants_remap_table;
    const struct rc_regalloc_state *regalloc_state;
    struct util_debug_callback *debug;
    enum rc_program_type type;
@@ -65,7 +64,6 @@ struct radeon_compiler {
    unsigned is_r400 : 1;
    unsigned is_r500 : 1;
    unsigned has_half_swizzles : 1;
-   unsigned has_presub : 1;
    unsigned has_omod : 1;
    unsigned disable_optimizations : 1;
    unsigned max_temp_regs;
@@ -75,23 +73,14 @@ struct radeon_compiler {
 
    int max_temp_index;
 
-   /* Whether to remove unused constants and empty holes in constant space. */
-   unsigned remove_unused_constants : 1;
-
    /* Math compatibility mode, for some PVS opcodes and for multiply by zero rules on R5xx */
    unsigned math_rules : 2;
-
-   /**
-    * Variables used internally, not be touched by callers
-    * of the compiler
-    */
-   /*@{*/
-   const struct rc_swizzle_caps *SwizzleCaps;
-   /*@}*/
 };
 
 void rc_init(struct radeon_compiler *c, const struct rc_regalloc_state *rs);
 void rc_destroy(struct radeon_compiler *c);
+void rc_take_shader_constants(struct radeon_compiler *c, struct rc_constant_list *constants,
+                              struct const_remap **remap_table);
 
 void rc_debug(struct radeon_compiler *c, const char *fmt, ...);
 void rc_error(struct radeon_compiler *c, const char *fmt, ...);
@@ -112,15 +101,13 @@ int rc_if_fail_helper(struct radeon_compiler *c, const char *file, int line, con
  */
 #define rc_assert(c, cond) (!(cond) && rc_if_fail_helper(c, __FILE__, __LINE__, #cond))
 
-void rc_mark_unused_channels(struct radeon_compiler *c, void *user);
+void rc_mark_unused_channels(struct radeon_compiler *c);
 void rc_calculate_inputs_outputs(struct radeon_compiler *c);
 void rc_transform_fragment_face(struct radeon_compiler *c, unsigned face);
 
 struct r300_fragment_program_compiler {
    struct radeon_compiler Base;
    struct rX00_fragment_program_code *code;
-   /* Optional transformations and features. */
-   struct r300_fragment_program_external_state state;
    /* Register corresponding to the depthbuffer. */
    unsigned OutputDepth;
    /* Registers corresponding to the four colorbuffers. */
@@ -143,15 +130,14 @@ struct r300_vertex_program_compiler {
 };
 
 void r3xx_compile_vertex_program(struct r300_vertex_program_compiler *c);
-void rc_vert_fc(struct radeon_compiler *compiler, void *user);
-void r300_vertex_program_dump(struct radeon_compiler *compiler, void *user);
+void rc_vert_fc(struct radeon_compiler *compiler);
+void r300_vertex_program_dump(struct radeon_compiler *compiler);
 
 struct radeon_compiler_pass {
-   const char *name;                                   /* Name of the pass. */
-   int dump;                                           /* Dump the program if Debug == 1? */
-   int predicate;                                      /* Run this pass? */
-   void (*run)(struct radeon_compiler *c, void *user); /* The main entrypoint. */
-   void *user;                                         /* Optional parameter which is passed to the run function. */
+   const char *name;                       /* Name of the pass. */
+   int dump;                               /* Dump the program if Debug == 1? */
+   int predicate;                          /* Run this pass? */
+   void (*run)(struct radeon_compiler *c); /* The main entrypoint. */
 };
 
 struct rc_program_stats {
@@ -174,8 +160,7 @@ struct rc_program_stats {
 void rc_get_stats(struct radeon_compiler *c, struct rc_program_stats *s);
 
 /* Executes a list of compiler passes given in the parameter 'list'. */
-bool rc_run_compiler_passes(struct radeon_compiler *c, struct radeon_compiler_pass *list);
-void rc_run_compiler(struct radeon_compiler *c, struct radeon_compiler_pass *list);
-void rc_validate_final_shader(struct radeon_compiler *c, void *user);
+void rc_run_compiler(struct radeon_compiler *c, const struct radeon_compiler_pass *list);
+void rc_validate_final_shader(struct radeon_compiler *c);
 
 #endif /* RADEON_COMPILER_H */

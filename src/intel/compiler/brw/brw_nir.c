@@ -2468,10 +2468,16 @@ lower_bit_size_callback(const nir_instr *instr, void *data)
       case nir_intrinsic_shuffle_down:
       case nir_intrinsic_shuffle_up_intel:
       case nir_intrinsic_shuffle_down_intel:
+         if (intrin->src[0].ssa->bit_size == 8)
+            return 16;
+         return 0;
+
       case nir_intrinsic_quad_broadcast:
       case nir_intrinsic_quad_swap_horizontal:
       case nir_intrinsic_quad_swap_vertical:
       case nir_intrinsic_quad_swap_diagonal:
+         if (intrin->src[0].ssa->bit_size == 1)
+            return 32;
          if (intrin->src[0].ssa->bit_size == 8)
             return 16;
          return 0;
@@ -2639,6 +2645,21 @@ brw_nir_select_divergence_options(const struct brw_compiler *compiler,
       nir_progress(true, impl, ~nir_metadata_divergence);
 }
 
+static bool
+lower_subgroup_filter(const nir_intrinsic_instr *intr, const void *data)
+{
+   /* Jay supports constant shuffle_up/down, but we still need to lower
+    * non-constant cases to general shuffles.
+    */
+   bool jay = data;
+   return !(jay && (intr->intrinsic == nir_intrinsic_shuffle_up ||
+                    intr->intrinsic == nir_intrinsic_shuffle_down) &&
+                   nir_src_is_const(intr->src[1]) &&
+                   intr->def.bit_size > 1 &&
+                   intr->def.bit_size <= 32 &&
+                   intr->def.num_components == 1);
+}
+
 /* Does some simple lowering and runs the standard suite of optimizations
  *
  * This is intended to be called more-or-less directly after you get the
@@ -2703,11 +2724,9 @@ brw_preprocess_nir(const struct brw_compiler *compiler, nir_shader *nir,
    OPT(nir_lower_global_vars_to_local);
    OPT(nir_lower_constant_convert_alu_types);
 
-   OPT(nir_split_var_copies);
    OPT(nir_split_struct_vars, nir_var_function_temp);
 
-   if (OPT(nir_opt_memcpy))
-      OPT(nir_split_var_copies);
+   OPT(nir_opt_memcpy);
 
    const struct nir_lower_var_copies_options early_var_copies_options = {
       .loop_array_copy_modes =
@@ -2808,11 +2827,12 @@ brw_preprocess_nir(const struct brw_compiler *compiler, nir_shader *nir,
        * read_first_invocation.
        */
       .lower_read_first_invocation = jay,
+      .filter = lower_subgroup_filter,
+      .filter_data = (const void*)(uintptr_t)jay,
 
-      /* TODO: jay supports quad broadcast and should(?) do swaphorizontal */
-      .lower_quad = jay,
       .lower_quad_vote = jay,
       .lower_vote_bool_eq = jay,
+      .lower_coarse_derivs = jay,
    };
    OPT(nir_lower_subgroups, &subgroups_options);
 
@@ -3108,7 +3128,6 @@ brw_nir_link_shaders(const struct brw_compiler *compiler,
       NIR_PASS(_, producer, nir_lower_io_vars_to_temporaries,
                  nir_shader_get_entrypoint(producer), nir_var_shader_out);
       NIR_PASS(_, producer, nir_lower_global_vars_to_local);
-      NIR_PASS(_, producer, nir_split_var_copies);
       NIR_PASS(_, producer, nir_lower_var_copies);
    }
 
@@ -3380,7 +3399,7 @@ get_mem_access_size_align(nir_intrinsic_op intrin, uint8_t bytes,
 
          /* Reject V5/V6/V7 components and clamp it to supported size. */
          if (comps > 4 && comps < 8)
-            comps = is_load ? 8 : 4;
+            comps = (is_load && align >= 32) ? 8 : 4;
 
          /* We would need to SIMD split for vec8+ */
          if (mem_cb_data->info->max_subgroup_size > 16)
@@ -3740,6 +3759,20 @@ brw_nir_lower_int64(brw_pass_tracker *pt)
       brw_nir_optimize(pt, true);
 }
 
+static bool
+brw_nir_lower_wa_22014129519(nir_shader *shader)
+{
+   nir_block *block = nir_impl_last_block(nir_shader_get_entrypoint(shader));
+   nir_builder b = nir_builder_at(nir_after_block_before_jump(block));
+
+   /* Insert the NIR equivelant of a URB fence for Wa_22014129519 */
+   nir_barrier(&b, .memory_scope = SCOPE_QUEUE_FAMILY,
+               .memory_semantics = NIR_MEMORY_RELEASE,
+               .memory_modes = nir_var_shader_out);
+
+   return nir_progress(true, block->impl, nir_metadata_control_flow);
+}
+
 /* Prepare the given shader for codegen
  *
  * This function is intended to be called right before going into the actual
@@ -3786,6 +3819,9 @@ brw_postprocess_nir_opts(brw_pass_tracker *pt)
    if (pt->key->use_efficient_64bit)
       OPT(intel_nir_lower_vec2_surface_sampler);
 
+   if (mesa_shader_stage_is_mesh(nir->info.stage))
+      OPT(brw_nir_lower_wa_22014129519);
+
    OPT(nir_opt_combine_barriers, combine_all_memory_barriers, NULL);
 
    while (OPT(nir_opt_algebraic_before_ffma)) {}
@@ -3815,6 +3851,12 @@ brw_postprocess_nir_opts(brw_pass_tracker *pt)
    }
 
    OPT(brw_nir_tag_speculative_access);
+
+   /* Reassociate relatively late, but make sure we clean up after. */
+   if (jay) {
+      OPT(nir_opt_reassociate,
+          nir_reassociate_scalar_math | nir_reassociate_cse_heuristic);
+   }
 
    brw_nir_optimize(pt, true);
 
@@ -3869,7 +3911,6 @@ brw_postprocess_nir_opts(brw_pass_tracker *pt)
    if (OPT(intel_nir_opt_peephole_ffma))
       OPT(nir_opt_shrink_vectors, false);
 
-   OPT(nir_opt_generate_bfi);
    OPT(nir_opt_reassociate_bfi);
 
    if (OPT(nir_opt_comparison_pre)) {
@@ -3889,8 +3930,10 @@ brw_postprocess_nir_opts(brw_pass_tracker *pt)
       OPT(nir_opt_peephole_select, &peephole_select_options);
    }
 
-   if (OPT(brw_nir_opt_systolic_vectorize, devinfo))
+   if (OPT(brw_nir_opt_systolic_vectorize, devinfo)) {
+      OPT(nir_remove_dead_variables, nir_var_function_temp, NULL);
       OPT(nir_lower_vars_to_ssa);
+   }
 
    OPT(brw_nir_lower_fsign);
    OPT(brw_nir_opt_fsat);

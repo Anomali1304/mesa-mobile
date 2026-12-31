@@ -331,8 +331,8 @@ create_gfx_pipeline_state(struct d3d12_context *ctx)
    }
 
    bool last_vertex_stage_writes_pos = (last_vertex_stage_nir->info.outputs_written & VARYING_BIT_POS) != 0;
-   if (last_vertex_stage_writes_pos && state->stages[MESA_SHADER_FRAGMENT] &&
-       !state->rast->base.rasterizer_discard) {
+   bool rasterizer_discard = state->rast->base.rasterizer_discard || !last_vertex_stage_writes_pos;
+   if (!rasterizer_discard && state->stages[MESA_SHADER_FRAGMENT]) {
       auto shader = state->stages[MESA_SHADER_FRAGMENT];
       pso_desc.PS = D3D12_SHADER_BYTECODE{ shader->bytecode, shader->bytecode_length };
    }
@@ -343,17 +343,24 @@ create_gfx_pipeline_state(struct d3d12_context *ctx)
    D3D12_STREAM_OUTPUT_DESC& stream_output_desc = (D3D12_STREAM_OUTPUT_DESC&)pso_desc.StreamOutput;
    stream_output_desc.NumEntries = num_entries;
    stream_output_desc.pSODeclaration = entries;
-   stream_output_desc.RasterizedStream = state->rast->base.rasterizer_discard ? D3D12_SO_NO_RASTERIZED_STREAM : 0;
+   stream_output_desc.RasterizedStream = rasterizer_discard ? D3D12_SO_NO_RASTERIZED_STREAM : 0;
    stream_output_desc.NumStrides = num_strides;
    stream_output_desc.pBufferStrides = strides;
    pso_desc.StreamOutput = stream_output_desc;
 
-   D3D12_BLEND_DESC& blend_state = (D3D12_BLEND_DESC&)pso_desc.BlendState;
-   blend_state = state->blend->desc;
-   if (state->has_float_rtv)
-      blend_state.RenderTarget[0].LogicOpEnable = false;
+   if (!rasterizer_discard) {
+      D3D12_BLEND_DESC& blend_state = (D3D12_BLEND_DESC&)pso_desc.BlendState;
+      blend_state = state->blend->desc;
+      if (state->has_float_rtv)
+         blend_state.RenderTarget[0].LogicOpEnable = false;
+   }
 
-   (d3d12_depth_stencil_desc_type&)pso_desc.DepthStencilState = state->zsa->desc;
+   d3d12_depth_stencil_desc_type& depth_stencil = (d3d12_depth_stencil_desc_type&)pso_desc.DepthStencilState;
+   depth_stencil = state->zsa->desc;
+   if (rasterizer_discard) {
+      depth_stencil.DepthEnable = false;
+      depth_stencil.StencilEnable = false;
+   }
    pso_desc.SampleMask = state->sample_mask;
 
    D3D12_RASTERIZER_DESC& rast = (D3D12_RASTERIZER_DESC&)pso_desc.RasterizerState;
@@ -376,15 +383,17 @@ create_gfx_pipeline_state(struct d3d12_context *ctx)
 
    pso_desc.PrimitiveTopologyType = topology_type(reduced_prim);
 
-   D3D12_RT_FORMAT_ARRAY& render_targets = (D3D12_RT_FORMAT_ARRAY&)pso_desc.RTVFormats;
-   render_targets.NumRenderTargets = state->num_cbufs;
-   for (unsigned i = 0; i < state->num_cbufs; ++i)
-      render_targets.RTFormats[i] = d3d12_rtv_format(ctx, i);
-   pso_desc.DSVFormat = state->dsv_format;
-
    DXGI_SAMPLE_DESC& samples = (DXGI_SAMPLE_DESC&)pso_desc.SampleDesc;
    samples.Count = state->samples;
-   if (state->num_cbufs || state->dsv_format != DXGI_FORMAT_UNKNOWN) {
+   if (rasterizer_discard) {
+      /* Leave RTVFormats/DSVFormat cleared when no stream is rasterized. */
+      samples.Count = 1;
+   } else if (state->num_cbufs || state->dsv_format != DXGI_FORMAT_UNKNOWN) {
+      D3D12_RT_FORMAT_ARRAY& render_targets = (D3D12_RT_FORMAT_ARRAY&)pso_desc.RTVFormats;
+      render_targets.NumRenderTargets = state->num_cbufs;
+      for (unsigned i = 0; i < state->num_cbufs; ++i)
+         render_targets.RTFormats[i] = d3d12_rtv_format(ctx, i);
+      pso_desc.DSVFormat = state->dsv_format;
       if (!state->zsa->desc.DepthEnable &&
           !state->zsa->desc.StencilEnable &&
           !state->rast->desc.MultisampleEnable &&

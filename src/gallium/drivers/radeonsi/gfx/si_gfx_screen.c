@@ -407,8 +407,6 @@ static void si_init_shader_caps(struct si_screen *sscreen)
       caps->supported_irs = (1 << PIPE_SHADER_IR_TGSI) | (1 << PIPE_SHADER_IR_NIR);
 
       /* Supported boolean features. */
-      caps->cont_supported = true;
-      caps->tgsi_sqrt_supported = true;
       caps->indirect_temp_addr = true;
       caps->indirect_const_addr = true;
       caps->integers = true;
@@ -645,7 +643,6 @@ static void si_init_gfx_caps(struct si_screen *sscreen)
    caps->allow_draw_out_of_order = true;
    caps->query_so_overflow = true;
    caps->glsl_tess_levels_as_inputs = true;
-   caps->device_reset_status_query = true;
    caps->texture_multisample = true;
    caps->allow_glthread_buffer_subdata_opt = true; /* TODO: remove if it's slow */
    caps->null_textures = true;

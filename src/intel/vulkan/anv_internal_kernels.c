@@ -29,6 +29,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "dev/intel_debug.h"
+#include "git_sha1.h"
 #include "intel/compiler/intel_nir.h"
 #include "util/macros.h"
 
@@ -226,7 +227,8 @@ anv_call_internal_shader(nir_builder *b,
          load_param(b, devinfo, 64, struct anv_dgc_gfx_params, seq_count_addr),
          load_param(b, devinfo, 32, struct anv_dgc_gfx_params, max_seq_count),
          load_param(b, devinfo, 32, struct anv_dgc_gfx_params, data_prolog_size),
-         load_param(b, devinfo, 32, struct anv_dgc_gfx_params, flags),
+         load_param(b, devinfo, 32, struct anv_dgc_gfx_params, fs_color_offset),
+         load_param(b, devinfo, 32, struct anv_dgc_gfx_params, fs_color_map),
          load_fragment_index(b));
       return sizeof(struct anv_dgc_gfx_params);
 
@@ -322,7 +324,6 @@ compile_shader(struct anv_device *device,
 
    NIR_PASS(_, nir, nir_lower_variable_initializers, ~0);
 
-   NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_split_per_member_structs);
 
    if (stage == MESA_SHADER_COMPUTE) {
@@ -403,6 +404,20 @@ compile_shader(struct anv_device *device,
 
    void *temp_ctx = ralloc_context(NULL);
 
+   debug_archiver *archiver = NULL;
+   if (INTEL_DEBUG(DEBUG_MDA) && INTEL_DEBUG(DEBUG_INTERNAL)) {
+      blake3_hash hash;
+      char hash_str[BLAKE3_HEX_LEN];
+      _mesa_blake3_compute(hash_key, hash_key_size, hash);
+      _mesa_blake3_format(hash_str, hash);
+
+      const char *archive_name =
+         ralloc_asprintf(temp_ctx, "%s.%s", hash_str, name);
+      archiver = debug_archiver_open(temp_ctx, archive_name,
+                                     PACKAGE_VERSION MESA_GIT_SHA1);
+      debug_archiver_set_prefix(archiver, _mesa_shader_stage_to_abbrev(stage));
+   }
+
    const intel_shader_bin *bin;
    struct anv_shader_internal *kernel = NULL;
    if (stage == MESA_SHADER_FRAGMENT) {
@@ -416,6 +431,7 @@ compile_shader(struct anv_device *device,
          .collect_register_pressure = true,
          .log_data = device,
          .debug_flag = DEBUG_WM,
+         .archiver = archiver,
       };
       bin = brw_compile(compiler, &params);
    } else {
@@ -430,6 +446,7 @@ compile_shader(struct anv_device *device,
          .collect_register_pressure = true,
          .log_data = device,
          .debug_flag = DEBUG_CS,
+         .archiver = archiver,
          .cs = {
             .dispatch = dispatch,
             .push = cs_push,
@@ -437,6 +454,8 @@ compile_shader(struct anv_device *device,
       };
       bin = brw_compile(compiler, &params);
    }
+
+   debug_archiver_close(archiver);
 
    assert(bin != NULL);
    if (bin == NULL)
@@ -514,14 +533,14 @@ anv_device_get_internal_shader(struct anv_device *device,
                          /* 1 load +
                           * 4 stores +
                           * 2 * (2 loads + 2 stores) +
-                          * 3 stores
+                          * 13 stores
                           */
-                         16 :
+                         26 :
                          /* 1 load +
                           * 2 * (2 loads + 3 stores) +
-                          * 3 stores
+                          * 9 stores
                           */
-                         14) +
+                         20) +
          /* 3 loads + 3 stores */
          (intel_needs_workaround(device->info, 16011107343) ? 6 : 0) +
          /* 3 loads + 3 stores */

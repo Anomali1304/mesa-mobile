@@ -699,76 +699,82 @@ END_TEST
 
 // TODO: If get_reg_impl() didn't fail here, only one of the s1 temporaries would be moved
 BEGIN_TEST(regalloc.pseudo_scalar_trans_vcc.get_reg_impl)
-   if (!setup_cs("", GFX12, CHIP_UNKNOWN))
-      return;
-
-   std::vector<Temp> tmps;
-   for (unsigned i = 0; i < 52; i++)
-      tmps.push_back(bld.pseudo(aco_opcode::p_unit_test, bld.def(s2)));
-   tmps.push_back(bld.pseudo(aco_opcode::p_unit_test, bld.def(s1)));
-   tmps.push_back(bld.pseudo(aco_opcode::p_unit_test, bld.def(s1)));
-
-   //>> s1: %_:s[0] = v_s_sqrt_f32 0
-   bld.vop3(aco_opcode::v_s_sqrt_f32, bld.def(s1), Operand::c32(0));
-
-   //; for i in range(51):
-   //;    insert_pattern(f'p_unit_test %_:s[{4+i*2}-{5+i*2}]')
-   //! p_unit_test %_:vcc
-   //! p_unit_test %_:s[1]
-   //! p_unit_test %_:s[2]
-   for (Temp t : tmps)
-      bld.pseudo(aco_opcode::p_unit_test, t);
-
-   finish_ra_test(ra_test_policy());
-END_TEST
-
-BEGIN_TEST(regalloc.pseudo_scalar_trans_vcc.compact_relocate)
-   for (unsigned subvariant = 0; subvariant <= 3; subvariant++) {
-      const char* names[] = {"_fiftythree_s2", "_fiftythree_s2_one_s1",
-                             "_twentysix_s4_one_s2_one_s1", "_twentysix_s4_three_s1"};
-      if (!setup_cs("", GFX12, CHIP_UNKNOWN, names[subvariant]))
+   for (amd_gfx_level gfx : {GFX12, GFX13}) {
+      if (!setup_cs("", gfx, CHIP_UNKNOWN))
          continue;
 
       std::vector<Temp> tmps;
-      if (subvariant <= 1) {
-         for (unsigned i = 0; i < 53; i++)
-            tmps.push_back(bld.pseudo(aco_opcode::p_unit_test, bld.def(s2, PhysReg(i * 2))));
-      } else if (subvariant >= 2) {
-         for (unsigned i = 0; i < 26; i++)
-            tmps.push_back(bld.pseudo(aco_opcode::p_unit_test, bld.def(s4, PhysReg(i * 4))));
-      }
-      if (subvariant == 2) {
-         tmps.push_back(bld.pseudo(aco_opcode::p_unit_test, bld.def(s2, PhysReg(104))));
-      } else if (subvariant == 3) {
-         tmps.push_back(bld.pseudo(aco_opcode::p_unit_test, bld.def(s1, PhysReg(104))));
-         tmps.push_back(bld.pseudo(aco_opcode::p_unit_test, bld.def(s1, PhysReg(105))));
-      }
-      if (subvariant >= 1)
-         tmps.push_back(bld.pseudo(aco_opcode::p_unit_test, bld.def(s1, PhysReg(106))));
+      for (unsigned i = 0; i < 52; i++)
+         tmps.push_back(bld.pseudo(aco_opcode::p_unit_test, bld.def(s2)));
+      tmps.push_back(bld.pseudo(aco_opcode::p_unit_test, bld.def(s1)));
+      tmps.push_back(bld.pseudo(aco_opcode::p_unit_test, bld.def(s1)));
 
-      //~gfx12_twentysix_s4_one_s2_one_s1>> s1: %_:s[104] = v_s_sqrt_f32 0
-      //~gfx12_twentysix_s4_three_s1>> s1: %_:s[104] = v_s_sqrt_f32 0
-      //~gfx12_fiftythree_s2>> s1: %_:s[0] = v_s_sqrt_f32 0
-      //~gfx12_fiftythree_s2_one_s1>> s1: %_:s[0] = v_s_sqrt_f32 0
+      //>> s1: %_:s[0] = v_s_sqrt_f32 0
       bld.vop3(aco_opcode::v_s_sqrt_f32, bld.def(s1), Operand::c32(0));
 
-      //; if variant in ['gfx12_fiftythree_s2', 'gfx12_fiftythree_s2_one_s1']:
-      //;    for i in range(52):
-      //;       insert_pattern(f'p_unit_test %_:s[{2+i*2}-{3+i*2}]')
-      //;    insert_pattern('p_unit_test %_:vcc')
-      //~gfx12_fiftythree_s2_one_s1! p_unit_test %_:s[1]
-      //; if variant in ['gfx12_twentysix_s4_one_s2_one_s1', 'gfx12_twentysix_s4_three_s1']:
-      //;    for i in range(26):
-      //;       insert_pattern(f'p_unit_test %_:s[{0+i*4}-{3+i*4}]')
-      //~gfx12_twentysix_s4_one_s2_one_s1! p_unit_test %_:vcc
-      //~gfx12_twentysix_s4_one_s2_one_s1! p_unit_test %_:s[105]
-      //~gfx12_twentysix_s4_three_s1! p_unit_test %_:s[105]
-      //~gfx12_twentysix_s4_three_s1! p_unit_test %_:vcc_lo
-      //~gfx12_twentysix_s4_three_s1! p_unit_test %_:vcc_hi
+      //; for i in range(51):
+      //;    insert_pattern(f'p_unit_test %_:s[{4+i*2}-{5+i*2}]')
+      //! p_unit_test %_:vcc
+      //! p_unit_test %_:s[1]
+      //! p_unit_test %_:s[2]
       for (Temp t : tmps)
          bld.pseudo(aco_opcode::p_unit_test, t);
 
-      finish_ra_test(ra_test_policy{.use_compact_relocate = true});
+      finish_ra_test(ra_test_policy());
+   }
+END_TEST
+
+BEGIN_TEST(regalloc.pseudo_scalar_trans_vcc.compact_relocate)
+   for (amd_gfx_level gfx : {GFX12, GFX13}) {
+      for (unsigned subvariant = 0; subvariant <= 3; subvariant++) {
+         const char* names[] = {"_fiftythree_s2", "_fiftythree_s2_one_s1",
+                                "_twentysix_s4_one_s2_one_s1", "_twentysix_s4_three_s1"};
+         if (!setup_cs("", gfx, CHIP_UNKNOWN, names[subvariant]))
+            continue;
+
+         std::vector<Temp> tmps;
+         if (subvariant <= 1) {
+            for (unsigned i = 0; i < 53; i++)
+               tmps.push_back(bld.pseudo(aco_opcode::p_unit_test, bld.def(s2, PhysReg(i * 2))));
+         } else if (subvariant >= 2) {
+            for (unsigned i = 0; i < 26; i++)
+               tmps.push_back(bld.pseudo(aco_opcode::p_unit_test, bld.def(s4, PhysReg(i * 4))));
+         }
+         if (subvariant == 2) {
+            tmps.push_back(bld.pseudo(aco_opcode::p_unit_test, bld.def(s2, PhysReg(104))));
+         } else if (subvariant == 3) {
+            tmps.push_back(bld.pseudo(aco_opcode::p_unit_test, bld.def(s1, PhysReg(104))));
+            tmps.push_back(bld.pseudo(aco_opcode::p_unit_test, bld.def(s1, PhysReg(105))));
+         }
+         if (subvariant >= 1)
+            tmps.push_back(bld.pseudo(aco_opcode::p_unit_test, bld.def(s1, PhysReg(106))));
+
+         //~gfx(12|13)_twentysix_s4_one_s2_one_s1>> s1: %_:s[104] = v_s_sqrt_f32 0
+         //~gfx(12|13)_twentysix_s4_three_s1>> s1: %_:s[104] = v_s_sqrt_f32 0
+         //~gfx(12|13)_fiftythree_s2>> s1: %_:s[0] = v_s_sqrt_f32 0
+         //~gfx(12|13)_fiftythree_s2_one_s1>> s1: %_:s[0] = v_s_sqrt_f32 0
+         bld.vop3(aco_opcode::v_s_sqrt_f32, bld.def(s1), Operand::c32(0));
+
+         //; if variant in ['gfx12_fiftythree_s2', 'gfx12_fiftythree_s2_one_s1',
+         //;                'gfx13_fiftythree_s2', 'gfx13_fiftythree_s2_one_s1']:
+         //;    for i in range(52):
+         //;       insert_pattern(f'p_unit_test %_:s[{2+i*2}-{3+i*2}]')
+         //;    insert_pattern('p_unit_test %_:vcc')
+         //~gfx(12|13)_fiftythree_s2_one_s1! p_unit_test %_:s[1]
+         //; if variant in ['gfx12_twentysix_s4_one_s2_one_s1', 'gfx12_twentysix_s4_three_s1',
+         //;                'gfx13_twentysix_s4_one_s2_one_s1', 'gfx13_twentysix_s4_three_s1']:
+         //;    for i in range(26):
+         //;       insert_pattern(f'p_unit_test %_:s[{0+i*4}-{3+i*4}]')
+         //~gfx(12|13)_twentysix_s4_one_s2_one_s1! p_unit_test %_:vcc
+         //~gfx(12|13)_twentysix_s4_one_s2_one_s1! p_unit_test %_:s[105]
+         //~gfx(12|13)_twentysix_s4_three_s1! p_unit_test %_:s[105]
+         //~gfx(12|13)_twentysix_s4_three_s1! p_unit_test %_:vcc_lo
+         //~gfx(12|13)_twentysix_s4_three_s1! p_unit_test %_:vcc_hi
+         for (Temp t : tmps)
+            bld.pseudo(aco_opcode::p_unit_test, t);
+
+         finish_ra_test(ra_test_policy{.use_compact_relocate = true});
+      }
    }
 END_TEST
 
@@ -1411,18 +1417,18 @@ create_call(std::vector<Operand> params, std::vector<Definition> defs, uint16_t 
       RegisterDemand(32, 32),
    };
 
-   BITSET_DECLARE(used_regs, 512) = {};
+   bitset<512> used_regs;
    for (Operand& param : params) {
       for (unsigned i = 0; i < param.size(); i++)
-         BITSET_SET(used_regs, param.physReg() + i);
+         used_regs[param.physReg() + i] = true;
    }
    for (Definition& def : defs) {
       for (unsigned i = 0; i < def.size(); i++)
-         BITSET_SET(used_regs, def.physReg() + i);
+         used_regs[def.physReg() + i] = true;
    }
    for (Operand& tmp : tmps) {
       for (unsigned i = 0; i < tmp.size(); i++)
-         BITSET_SET(used_regs, tmp.physReg() + i);
+         used_regs[tmp.physReg() + i] = true;
    }
 
    Definition return_addr(bld.tmp(s2));
@@ -1430,19 +1436,18 @@ create_call(std::vector<Operand> params, std::vector<Definition> defs, uint16_t 
    Operand target_sgpr(bld.tmp(s2));
    Operand target_vgpr(bld.tmp(v2));
    for (int16_t i = 0; i < MIN2(abi.block_size.preserved_size.sgpr, 100); i++) {
-      if (!BITSET_TEST(used_regs, i) && !stack_ptr.isPrecolored())
+      if (!used_regs[i] && !stack_ptr.isPrecolored())
          stack_ptr.setPrecolored(PhysReg(i));
    }
    for (int16_t i = abi.block_size.preserved_size.sgpr; i < 100; i += 2) {
-      bool clear = !BITSET_TEST(used_regs, i) && !BITSET_TEST(used_regs, i + 1);
+      bool clear = !used_regs[i] && !used_regs[i + 1];
       if (clear && !target_sgpr.isPrecolored())
          target_sgpr.setPrecolored(PhysReg(i));
       else if (clear && !return_addr.isPrecolored())
          return_addr.setPrecolored(PhysReg(i));
    }
    for (int16_t i = 256 + preserved_vgprs; i < 511; i++) {
-      if (!BITSET_TEST(used_regs, i) && !BITSET_TEST(used_regs, i + 1) &&
-          !target_vgpr.isPrecolored())
+      if (!used_regs[i] && !used_regs[i + 1] && !target_vgpr.isPrecolored())
          target_vgpr.setPrecolored(PhysReg(i));
    }
 

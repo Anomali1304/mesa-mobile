@@ -98,10 +98,15 @@ panfrost_precomp_shader_create(
 
    pan_cast_and_pack(spd.cpu, SHADER_PROGRAM, cfg) {
       cfg.stage = pan_shader_stage(&res->info);
+#if PAN_ARCH >= 15
+      cfg.register_count = pan_register_count(res->info.work_reg_count);
+      cfg.preload.r0_r15 = res->info.preload;
+#else
       cfg.register_allocation =
          pan_register_allocation(res->info.work_reg_count);
-      cfg.binary = res->code_ptr;
       cfg.preload.r48_r63 = (res->info.preload >> 48);
+#endif
+      cfg.binary = res->code_ptr;
       cfg.flush_to_zero_mode = panfrost_ftz_mode(&res->info);
    }
 
@@ -356,7 +361,7 @@ GENX(panfrost_launch_precomp)(struct panfrost_batch *batch,
 
    unsigned threads_per_wg =
       shader->local_size.x * shader->local_size.y * shader->local_size.z;
-   unsigned max_thread_cnt = pan_compute_max_thread_count(
+   unsigned max_thread_cnt = pan_compute_max_threads_per_core(
       &dev->kmod.dev->props, shader->info.work_reg_count);
 
    /* Pick the task_axis and task_increment to maximize thread utilization. */

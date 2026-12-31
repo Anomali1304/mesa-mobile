@@ -976,29 +976,29 @@ kgsl_syncobj_wait(struct tu_device *device,
       if (abs_timeout_ns == 0)
          return VK_TIMEOUT; // If this is a simple poll then we can return early
 
-      pthread_mutex_lock(&device->submit_mutex);
+      mtx_lock(&device->submit_mutex);
       struct timespec abstime;
       timespec_from_nsec(&abstime, abs_timeout_ns);
 
       while (s->state == KGSL_SYNCOBJ_STATE_UNSIGNALED) {
          int ret;
          if (abs_timeout_ns == UINT64_MAX) {
-            ret = pthread_cond_wait(&device->timeline_cond,
-                                    &device->submit_mutex);
+            ret = u_cnd_monotonic_wait(&device->timeline_cond,
+                                       &device->submit_mutex);
          } else {
-            ret = pthread_cond_timedwait(&device->timeline_cond,
-                                         &device->submit_mutex, &abstime);
+            ret = u_cnd_monotonic_timedwait(&device->timeline_cond,
+                                            &device->submit_mutex, &abstime);
          }
-         if (ret != 0) {
-            pthread_mutex_unlock(&device->submit_mutex);
-            if (ret == ETIMEDOUT)
+         if (ret != thrd_success) {
+            mtx_unlock(&device->submit_mutex);
+            if (ret == thrd_timedout)
                return VK_TIMEOUT;
 
-            return vk_errorf(device, VK_ERROR_UNKNOWN, "KGSL pending sync wait failed: %s", strerror(ret));
+            return vk_errorf(device, VK_ERROR_UNKNOWN, "KGSL pending sync wait failed: %d", ret);
          }
       }
 
-      pthread_mutex_unlock(&device->submit_mutex);
+      mtx_unlock(&device->submit_mutex);
    }
 
    switch (s->state) {
@@ -2176,6 +2176,7 @@ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
       ((info.chip_id >> 16) & 0xff) * 10 +
       ((info.chip_id >>  8) & 0xff);
    device->dev_id.chip_id = info.chip_id;
+   fd_dev_check_gmem_size(&device->dev_id, info.gmem_sizebytes);
    device->gmem_size = debug_get_num_option("TU_GMEM", info.gmem_sizebytes);
    device->gmem_base = gmem_iova;
 
@@ -2193,7 +2194,6 @@ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
    device->sync_types[2] = NULL;
 
    device->heap.size = tu_get_system_heap_size(device);
-   device->heap.used = 0u;
    device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
 
    device->has_set_iova = kgsl_is_memory_type_supported(

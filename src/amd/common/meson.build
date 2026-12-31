@@ -14,6 +14,7 @@ amd_register_files = [
   '../registers/gfx11.json',
   '../registers/gfx115.json',
   '../registers/gfx12.json',
+  '../registers/gfx13.json',
 
   # Manually written:
   '../registers/pkt3.json',
@@ -31,12 +32,15 @@ amd_packet_files = [
 
   '../packets/cp_pm4_table_data_gfx12.json',
   '../packets/pm4_it_opcodes_gfx12.h',
+
+  '../packets/cp_pm4_table_data_gfx13.json',
+  '../packets/pm4_it_opcodes_gfx13.h',
 ]
 
 amd_packet_headers = []
 amd_ib_parsers = []
 
-foreach gen : ['gfx11', 'gfx12']
+foreach gen : ['gfx11', 'gfx12', 'gfx13']
   amd_packet_headers += custom_target(
     'amd_cp_packets_' + gen + '.h',
     input : ['../packets/parse_cp_pm4_table_data_json.py', amd_packet_files],
@@ -274,6 +278,7 @@ if with_amd_rdp
       idep_parson
     ],
     link_with: [libamd_common],
+    cpp_args : cpp.get_supported_arguments(['-fno-rtti']),
     gnu_symbol_visibility : 'hidden',
     build_by_default : false
   )

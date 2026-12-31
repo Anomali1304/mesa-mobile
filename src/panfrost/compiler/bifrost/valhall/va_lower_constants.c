@@ -8,6 +8,7 @@
 #include "bi_debug.h"
 #include "va_compiler.h"
 #include "valhall.h"
+#include "panfrost/lib/pan_env.h"
 
 /* Only some special immediates are available, as specified in the Table of
  * Immediates in the specification. Other immediates must be lowered, either to
@@ -99,6 +100,10 @@ va_move_const_to_fau(bi_builder *b, uint32_t value)
 
    int idx = pan_lookup_pushed_imm(fau, value);
    if (idx >= 0) {
+      /* Its upper half is zero for good now */
+      if (idx + 1 == (int)b->shader->fau_open_half)
+         b->shader->fau_open_half = 0;
+
       return bi_fau((enum bir_fau)(BIR_FAU_UNIFORM | (idx >> 1)), idx & 1);
    }
 
@@ -108,6 +113,71 @@ va_move_const_to_fau(bi_builder *b, uint32_t value)
    }
 
    return bi_null();
+}
+
+/* Can this source read the constant from one half of a FAU word? */
+static bool
+va_const_as_half(const bi_context *ctx, uint32_t value,
+                 struct va_src_info info, uint16_t *half)
+{
+   if (ctx->arch != 9 || !info.swizzle || pan_env_flag("PAN_NO_HALF_CONST"))
+      return false;
+
+   if (info.size == VA_SIZE_16) {
+      *half = value & 0xffff;
+      return (value >> 16) == *half;
+   } else if (info.size == VA_SIZE_32) {
+      *half = _mesa_float_to_half(uif(value));
+      return fui(_mesa_half_to_float(*half)) == value;
+   }
+
+   return false;
+}
+
+/* Two such constants share a word: ctx->fau_open_half remembers the last
+ * word that still has its upper half free. */
+static bi_index
+va_move_half_to_fau(bi_builder *b, uint16_t half, bool absneg)
+{
+   bi_context *ctx = b->shader;
+   struct pan_fau_layout *fau = ctx->info.fau;
+
+   for (unsigned neg = 0; neg <= absneg; ++neg) {
+      const uint16_t want = half ^ (neg ? 0x8000 : 0);
+
+      for (unsigned i = 0; i < fau->count; ++i) {
+         if (!BITSET_TEST(fau->is_const, i))
+            continue;
+
+         const unsigned halves = i + 1 == ctx->fau_open_half ? 1 : 2;
+         for (unsigned h = 0; h < halves; ++h) {
+            if (((fau->words[i].constant >> (16 * h)) & 0xffff) != want)
+               continue;
+
+            bi_index idx = bi_half(
+               bi_fau((enum bir_fau)(BIR_FAU_UNIFORM | (i >> 1)), i & 1), h);
+            idx.neg = neg;
+            return idx;
+         }
+      }
+   }
+
+   unsigned word, h = 0;
+
+   if (ctx->fau_open_half) {
+      word = ctx->fau_open_half - 1;
+      h = 1;
+      fau->words[word].constant |= (uint32_t)half << 16;
+      ctx->fau_open_half = 0;
+   } else if (pan_fau_available(fau) > 0) {
+      word = pan_fau_emit_const(fau, half);
+      ctx->fau_open_half = word + 1;
+   } else {
+      return bi_null();
+   }
+
+   return bi_half(
+      bi_fau((enum bir_fau)(BIR_FAU_UNIFORM | (word >> 1)), word & 1), h);
 }
 
 static bi_index
@@ -199,7 +269,7 @@ va_lookup_constant(uint32_t value, struct va_src_info info, bool is_signed)
  * descriptor costs no ALU and the two moves that materialise the register pair
  * go away. This is the form the blob uses (its 49 FS reads u2).
  */
-static bool
+bool
 va_op_is_tex_desc(enum bi_opcode op)
 {
    switch (op) {
@@ -303,7 +373,10 @@ va_resolve_constant(bi_builder *b, uint32_t value, struct va_src_info info,
    }
 
    if (!staging && try_move_to_fau) {
-      bi_index c = va_move_const_to_fau(b, value);
+      uint16_t half;
+      bi_index c = va_const_as_half(b->shader, value, info, &half)
+                      ? va_move_half_to_fau(b, half, info.absneg)
+                      : va_move_const_to_fau(b, value);
       if (!bi_is_null(c))
          return c;
    }
@@ -350,6 +423,19 @@ va_resolve_swizzles(bi_context *ctx, bi_instr *I, unsigned s)
    return value;
 }
 
+/* Key of a constant in the histogram: the same half counts as one, whether
+ * 16-bit or 32-bit math reads it, and with either sign. */
+static uint64_t
+va_const_key(const bi_context *ctx, uint32_t value, struct va_src_info info)
+{
+   uint16_t half;
+
+   if (!va_const_as_half(ctx, value, info, &half))
+      return value;
+
+   return VA_CONST_KEY_HALF | (info.absneg ? half & 0x7fff : half);
+}
+
 void
 va_lower_constants(bi_context *ctx, bi_instr *I, struct hash_table_u64 *counts, uint32_t min_fau_count)
 {
@@ -365,7 +451,8 @@ va_lower_constants(bi_context *ctx, bi_instr *I, struct hash_table_u64 *counts, 
          struct va_src_info info = va_src_info(I->op, s);
          const uint32_t value = va_resolve_swizzles(ctx, I, s);
 
-         const uint32_t count = (uintptr_t)_mesa_hash_table_u64_search(counts, value);
+         const uint32_t count = (uintptr_t)_mesa_hash_table_u64_search(
+            counts, va_const_key(ctx, value, info));
          const bool move_to_fau = count >= min_fau_count;
 
          bi_index cons =
@@ -412,8 +499,9 @@ va_count_constants(bi_context *ctx, bi_instr *I, struct hash_table_u64 *counts)
       /* We want to move constants that can't be created from built-in
        * constants into the FAU if they are not staging register sources. */
       if (!can_lut) {
-         uint32_t count = (uintptr_t)_mesa_hash_table_u64_search(counts, value);
-         _mesa_hash_table_u64_insert(counts, value, (void*)(uintptr_t)(count + 1));
+         const uint64_t key = va_const_key(ctx, value, info);
+         uint32_t count = (uintptr_t)_mesa_hash_table_u64_search(counts, key);
+         _mesa_hash_table_u64_insert(counts, key, (void*)(uintptr_t)(count + 1));
       }
    }
 }

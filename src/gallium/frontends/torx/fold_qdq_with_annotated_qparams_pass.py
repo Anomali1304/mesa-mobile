@@ -12,9 +12,10 @@ from typing import Final, NamedTuple, cast
 
 import torch
 import executorch
-from executorch.backends.transforms.utils import get_param_tensor, is_buffer, is_get_attr_node, is_lifted_tensor_constant, is_param
-from executorch.exir.pass_base import ExportPass, PassResult
-from executorch.exir.backend.backend_details import ExportedProgram
+from executorch.backends.transforms.utils import get_param_tensor, is_param_node
+from executorch.exir.pass_base import PassResult
+
+from .torx_pass import TorxPass
 
 qd = executorch.exir.dialects._ops.ops.edge.quantized_decomposed
 
@@ -50,6 +51,13 @@ def is_dequantize(node) -> bool:
     )
 
 
+def is_dequantize_per_channel(node) -> bool:
+    return isinstance(node, torch.fx.Node) and node.target in (
+        DEQUANT_PER_CHANNEL_OP,
+        torch.ops.quantized_decomposed.dequantize_per_channel.default,
+    )
+
+
 class QuantArgs(NamedTuple):
     scale: list[float] | float
     zp: list[int] | int
@@ -58,6 +66,57 @@ class QuantArgs(NamedTuple):
     dtype: torch.dtype
     axis: int = 0
     per_channel: bool = False
+
+    def quantize_value(self, x: torch.Tensor | float) -> torch.Tensor:
+        """Quantizes the input tensor or value to a quantized tensor.
+
+        If the input is not a tensor, it is converted to a tensor first. If
+        self.per_channel is True, the quantization is done per channel,
+        otherwise it is done per tensor.
+
+        """
+        if not isinstance(x, torch.Tensor):
+            x = torch.Tensor([x])
+        x = x.to(torch.float32)
+        if self.per_channel:
+            q_op = QUANT_PER_CHANNEL_OP
+            args = (
+                x,
+                torch.tensor(self.scale),
+                torch.tensor(self.zp),
+                self.axis,
+                self.qmin,
+                self.qmax,
+                self.dtype,
+            )
+        else:
+            q_op = QUANT_PER_TENSOR_OP
+            args = (x, self.scale, self.zp, self.qmin, self.qmax, self.dtype)  # type: ignore[assignment]
+        return q_op(*args)
+
+    def dequantize_value(self, qx: torch.Tensor) -> torch.Tensor:
+        """Dequantizes the input tensor or value to a dequantized tensor  If the
+        input is not a tensor, it is converted to a tensor first.
+
+        If self.per_channel is True, the dequantization is done per channel,
+        otherwise it is done per tensor.
+
+        """
+        if self.per_channel:
+            dq_op = DEQUANT_PER_CHANNEL_OP
+            args = (
+                qx,
+                torch.tensor(self.scale),
+                torch.tensor(self.zp),
+                self.axis,
+                self.qmin,
+                self.qmax,
+                self.dtype,
+            )
+        else:
+            dq_op = DEQUANT_PER_TENSOR_OP
+            args = (qx, self.scale, self.zp, self.qmin, self.qmax, self.dtype)  # type: ignore[assignment]
+        return dq_op(*args)
 
     @classmethod
     def from_operator(cls, op, args):
@@ -117,15 +176,7 @@ class QuantArgs(NamedTuple):
             )
         return self.zp
 
-def is_param_node(exp_prog: ExportedProgram, node: torch.fx.Node) -> bool:
-    return (
-        is_get_attr_node(node)
-        or is_param(exp_prog, node)
-        or is_buffer(exp_prog, node)
-        or is_lifted_tensor_constant(exp_prog, node)
-    )
-
-class FoldAndAnnotateQParamsPass(ExportPass):
+class FoldAndAnnotateQParamsPass(TorxPass):
     """
     A pass that walks the graph and removes any DQ and Q nodes before and after the target
      node.

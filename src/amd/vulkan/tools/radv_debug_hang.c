@@ -233,10 +233,15 @@ radv_finish_trace(struct radv_device *device)
 }
 
 static void
-radv_dump_trace(const struct radv_device *device, struct ac_cmdbuf *cs, FILE *f)
+radv_dump_trace(const struct radv_device *device, const struct radv_winsys_submit_info *submit_info, FILE *f)
 {
    fprintf(f, "Trace ID: %x\n", device->trace_data->primary_id);
-   device->ws->cs_dump(cs, f, (const int *)&device->trace_data->primary_id, 2, RADV_CS_DUMP_TYPE_MAIN_IBS);
+
+   assert(submit_info->cs_count <= 2);
+   for (uint32_t i = 0; i < submit_info->cs_count; i++) {
+      device->ws->cs_dump(submit_info->cs_array[i], f, (const int *)&device->trace_data->primary_id, 2,
+                          RADV_CS_DUMP_TYPE_MAIN_IBS);
+   }
 }
 
 static void
@@ -653,7 +658,7 @@ radv_dump_queue_state(struct radv_queue *queue, const char *dump_dir, const char
                found = true;
             }
 
-            struct radv_shader *shader = radv_find_shader(device, waves[0].pc);
+            struct radv_shader *shader = radv_find_shader(device, waves[i].pc);
             if (shader) {
                radv_dump_annotated_shader(device, shader, shader->info.stage, waves, num_waves, f);
                if (waves[i].matched)
@@ -852,6 +857,7 @@ static char *
 radv_create_dump_dir()
 {
 #ifndef _WIN32
+   const char *home = os_get_option_secure("HOME");
    char dump_dir[256], buf_time[128];
    struct tm *timep, result;
    time_t raw_time;
@@ -860,7 +866,7 @@ radv_create_dump_dir()
    timep = os_localtime(&raw_time, &result);
    strftime(buf_time, sizeof(buf_time), "%Y.%m.%d_%H.%M.%S", timep);
 
-   snprintf(dump_dir, sizeof(dump_dir), "%s/" RADV_DUMP_DIR "_%d_%s", debug_get_option("HOME", "."), getpid(),
+   snprintf(dump_dir, sizeof(dump_dir), "%s/" RADV_DUMP_DIR "_%d_%s", home ? home : ".", getpid(),
             buf_time);
    if (mkdir(dump_dir, 0774) && errno != EEXIST) {
       fprintf(stderr, "radv: can't create directory '%s' (%i).\n", dump_dir, errno);
@@ -942,7 +948,7 @@ radv_check_gpu_hangs(struct radv_queue *queue, const struct radv_winsys_submit_i
 
       switch (i) {
       case RADV_DEVICE_FAULT_CHUNK_TRACE:
-         radv_dump_trace(device, submit_info->cs_array[0], f);
+         radv_dump_trace(device, submit_info, f);
          break;
       case RADV_DEVICE_FAULT_CHUNK_QUEUE_STATE:
          radv_dump_queue_state(queue, dump_dir, wave_dump, f);
@@ -999,11 +1005,10 @@ radv_check_gpu_hangs(struct radv_queue *queue, const struct radv_winsys_submit_i
 
       report = ralloc_strdup(NULL, "========== RADV GPU hang report ==========\n");
       for (uint32_t i = 0; i < RADV_DEVICE_FAULT_CHUNK_COUNT; i++) {
-         if (!chunks[i].size)
-            continue;
-
-         ralloc_asprintf_append(&report, "\n========== %s ==========\n", chunks[i].name);
-         ralloc_asprintf_append(&report, "%s", chunks[i].ptr);
+         if (chunks[i].size) {
+            ralloc_asprintf_append(&report, "\n========== %s ==========\n", chunks[i].name);
+            ralloc_asprintf_append(&report, "%s", chunks[i].ptr);
+         }
 
          free(chunks[i].ptr);
       }

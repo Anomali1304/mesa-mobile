@@ -174,8 +174,72 @@ lcra_forbidden(struct lcra_state *l, unsigned i)
    return forbidden;
 }
 
+/* A copy between two nodes. It is gone if reg(node) == reg(other) + delta. */
+struct lcra_copy {
+   unsigned other;
+   int delta;
+};
+
+struct lcra_copies {
+   /* Those of node i are list[first[i]] to list[first[i + 1] - 1] */
+   unsigned *first;
+   struct lcra_copy *list;
+};
+
+static uint64_t
+lcra_shift(uint64_t regs, int delta)
+{
+   return delta >= 0 ? regs << delta : regs >> -delta;
+}
+
+/* Of the allowed registers, the one that saves most copies, the lowest one if
+ * there are several. A copy to a vector that has no register yet is saved later
+ * if the vector fits around this register, and next to what else goes into it. */
+static unsigned
+lcra_choose(struct lcra_state *l, const struct lcra_copies *copies,
+            unsigned node, uint64_t allowed)
+{
+   unsigned score[64] = {0};
+   unsigned best = ffsll(allowed) - 1;
+
+   for (unsigned c = copies->first[node]; c < copies->first[node + 1]; ++c) {
+      const struct lcra_copy *copy = &copies->list[c];
+      const unsigned o = copy->other;
+
+      if (l->solutions[o] != ~0) {
+         const int reg = (int)l->solutions[o] + copy->delta;
+         if (reg >= 0 && reg < 64)
+            score[reg] += 8;
+         continue;
+      }
+
+      const uint64_t fits = l->affinity[o] & ~lcra_forbidden(l, o);
+      u_foreach_bit64(reg, lcra_shift(fits, copy->delta) & allowed)
+         score[reg]++;
+
+      for (unsigned k = copies->first[o]; k < copies->first[o + 1]; ++k) {
+         const struct lcra_copy *next = &copies->list[k];
+         if (next->other == node || l->solutions[next->other] == ~0)
+            continue;
+
+         const int base = (int)l->solutions[next->other] + next->delta;
+         const int reg = base + copy->delta;
+         if (base >= 0 && base < 64 && (fits & BITFIELD64_BIT(base)) &&
+             reg >= 0 && reg < 64)
+            score[reg] += 4;
+      }
+   }
+
+   u_foreach_bit64(reg, allowed) {
+      if (score[reg] > score[best])
+         best = reg;
+   }
+
+   return best;
+}
+
 static bool
-lcra_solve(struct lcra_state *l)
+lcra_solve(struct lcra_state *l, const struct lcra_copies *copies)
 {
    for (unsigned step = 0; step < l->node_count; ++step) {
       if (l->solutions[step] != ~0)
@@ -188,7 +252,8 @@ lcra_solve(struct lcra_state *l)
       /* First fit: the lowest allowed register */
       uint64_t allowed = l->affinity[step] & ~lcra_forbidden(l, step);
       if (allowed) {
-         l->solutions[step] = ffsll(allowed) - 1;
+         l->solutions[step] = copies ? lcra_choose(l, copies, step, allowed)
+                                     : ffsll(allowed) - 1;
          succ = true;
       }
 
@@ -200,6 +265,88 @@ lcra_solve(struct lcra_state *l)
    }
 
    return true;
+}
+
+/* Node j just got its register: what does that forbid to the nodes next to it?
+ * The row of j has the constraints seen from j, see lcra_forbidden(). */
+static void
+lcra_forbid_neighbours(struct lcra_state *l, unsigned j, uint64_t *forbidden)
+{
+   const int reg = l->solutions[j];
+
+#define LCRA_FORBID(i, constraint)                                             \
+   do {                                                                        \
+      u_foreach_bit(b, (constraint)) {                                         \
+         const int other = reg - ((int)b - 7);                                 \
+         if (other >= 0 && other < 64)                                         \
+            forbidden[i] |= BITFIELD64_BIT(other);                             \
+      }                                                                        \
+   } while (0)
+
+   if (nodearray_is_sparse(&l->linear[j])) {
+      nodearray_sparse_foreach(&l->linear[j], elem)
+         LCRA_FORBID(nodearray_sparse_key(elem), nodearray_sparse_value(elem));
+   } else {
+      nodearray_value *row = l->linear[j].dense;
+
+      for (unsigned i = 0; i < l->node_count; ++i)
+         LCRA_FORBID(i, row[i]);
+   }
+
+#undef LCRA_FORBID
+}
+
+/* Program order is right for scalars, but vectors need their registers next to
+ * each other and aligned, and what is live across a BLEND cannot be in r0-r15.
+ * When these come late, there is room but not for them. So take the node with
+ * the fewest registers left to choose from next, every time. */
+static bool
+lcra_solve_tight(struct lcra_state *l, const struct lcra_copies *copies)
+{
+   uint64_t *forbidden = calloc(l->node_count, sizeof(*forbidden));
+   unsigned *todo = malloc(sizeof(*todo) * l->node_count);
+   unsigned count = 0;
+   bool success = true;
+
+   for (unsigned i = 0; i < l->node_count; ++i) {
+      if (l->solutions[i] != ~0)
+         lcra_forbid_neighbours(l, i, forbidden);
+      else if (l->affinity[i])
+         todo[count++] = i;
+   }
+
+   while (count) {
+      unsigned best = 0, best_choices = ~0;
+
+      for (unsigned t = 0; t < count; ++t) {
+         const unsigned choices =
+            util_bitcount64(l->affinity[todo[t]] & ~forbidden[todo[t]]);
+
+         if (choices < best_choices ||
+             (choices == best_choices && todo[t] < todo[best])) {
+            best = t;
+            best_choices = choices;
+         }
+      }
+
+      const unsigned node = todo[best];
+      const uint64_t allowed = l->affinity[node] & ~forbidden[node];
+
+      if (!allowed) {
+         l->spill_node = node;
+         success = false;
+         break;
+      }
+
+      l->solutions[node] = copies ? lcra_choose(l, copies, node, allowed)
+                                  : ffsll(allowed) - 1;
+      lcra_forbid_neighbours(l, node, forbidden);
+      todo[best] = todo[--count];
+   }
+
+   free(forbidden);
+   free(todo);
+   return success;
 }
 
 /* Register spilling is implemented with a cost-benefit system. Costs are set
@@ -232,7 +379,8 @@ bi_liveness_ins_update_ra(uint8_t *live, bi_instr *ins)
    /* live_in[s] = GEN[s] + (live_out[s] - KILL[s]) */
 
    bi_foreach_dest(ins, d) {
-      live[ins->dest[d].value] &= ~bi_writemask(ins, d);
+      if (!ins->keep_half)
+         live[ins->dest[d].value] &= ~bi_writemask(ins, d);
    }
 
    bi_foreach_ssa_src(ins, src) {
@@ -325,9 +473,17 @@ bi_compute_liveness_ra(bi_context *ctx)
 #define EVEN_BITS_MASK (0x5555555555555555ull)
 
 static uint64_t
-bi_make_affinity(uint64_t clobber, unsigned count, bool split_file)
+bi_make_affinity(uint64_t clobber, unsigned count, bool split_file,
+                 bool contains_blend, unsigned arch)
 {
    uint64_t clobbered = 0;
+
+   /* Blend shaders might read sample_id, but unlike cumulative_coverage, it's
+    * not explicitly preloaded by BLEND.
+    * Add it to the clobber set to ensure it's not written to before being read
+    * in the blend shader, even by multi register writes. */
+   if (contains_blend)
+      clobber |= BITFIELD64_BIT(bi_preload_reg(BI_PRELOAD_SAMPLE_ID, arch));
 
    for (unsigned i = 0; i < count; ++i)
       clobbered |= (clobber >> i);
@@ -381,7 +537,7 @@ static void
 bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
                      struct bi_live_set *ls,
                      uint64_t preload_live, unsigned node_count, bool is_blend,
-                     bool split_file, unsigned arch)
+                     bool contains_blend, bool split_file, unsigned arch)
 {
    bool aligned_sr = arch >= 9;
 
@@ -406,8 +562,9 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
           * offset, so we shift right. */
          unsigned count = bi_count_write_registers(ins, d);
          unsigned offset = ins->dest[d].offset;
-         uint64_t affinity =
-            bi_make_affinity(preload_live, count, split_file) >> offset;
+         uint64_t affinity = bi_make_affinity(preload_live, count, split_file,
+                                              contains_blend, arch) >>
+                             offset;
          /* Valhall needs >= 64-bit staging writes to be pair-aligned */
          if (aligned_sr && (count >= 2 || offset))
             affinity &= EVEN_BITS_MASK;
@@ -487,6 +644,8 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
       /* bi_liveness_ins_update_ra, keeping the live set in sync */
       bi_foreach_dest(ins, d) {
          unsigned v = ins->dest[d].value;
+         if (ins->keep_half)
+            continue;
          live[v] &= ~bi_writemask(ins, d);
          if (!live[v])
             bi_live_set_del(ls, v);
@@ -505,7 +664,8 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
 }
 
 static void
-bi_compute_interference(bi_context *ctx, struct lcra_state *l, bool full_regs)
+bi_compute_interference(bi_context *ctx, struct lcra_state *l, bool full_regs,
+                        bool contains_blend)
 {
    bi_compute_liveness_ra(ctx);
    bi_postra_liveness(ctx);
@@ -519,14 +679,93 @@ bi_compute_interference(bi_context *ctx, struct lcra_state *l, bool full_regs)
       uint8_t *live = mem_dup(blk->live_out, ctx->ssa_alloc);
 
       bi_mark_interference(blk, l, live, &ls, blk->reg_live_out,
-                           ctx->ssa_alloc, ctx->inputs->is_blend, !full_regs,
-                           ctx->arch);
+                           ctx->ssa_alloc, ctx->inputs->is_blend,
+                           contains_blend, !full_regs, ctx->arch);
 
       free(live);
    }
 
    free(ls.list);
    free(ls.pos);
+}
+
+static bool
+bi_is_plain_copy(const bi_instr *I)
+{
+   return I->op == BI_OPCODE_MOV_I32 && bi_is_ssa(I->dest[0]) &&
+          bi_is_ssa(I->src[0]) && I->dest[0].value != I->src[0].value &&
+          I->src[0].swizzle == BI_SWIZZLE_H01;
+}
+
+static struct lcra_copies
+bi_find_copies(bi_context *ctx, void *mem)
+{
+   struct lcra_copies copies = {
+      .first = rzalloc_array(mem, unsigned, ctx->ssa_alloc + 2),
+   };
+   unsigned count = 0;
+
+   bi_foreach_instr_global(ctx, I) {
+      if (bi_is_plain_copy(I)) {
+         copies.first[I->dest[0].value + 2]++;
+         copies.first[I->src[0].value + 2]++;
+         count += 2;
+      }
+   }
+
+   for (unsigned i = 2; i < ctx->ssa_alloc + 2; ++i)
+      copies.first[i] += copies.first[i - 1];
+
+   copies.list = ralloc_array(mem, struct lcra_copy, count);
+
+   bi_foreach_instr_global(ctx, I) {
+      if (bi_is_plain_copy(I)) {
+         const bi_index d = I->dest[0], s = I->src[0];
+         const int delta = (int)s.offset - (int)d.offset;
+
+         copies.list[copies.first[d.value + 1]++] =
+            (struct lcra_copy){s.value, delta};
+         copies.list[copies.first[s.value + 1]++] =
+            (struct lcra_copy){d.value, -delta};
+      }
+   }
+
+   return copies;
+}
+
+/* First with an eye on copies that need no instruction. That may take more
+ * registers in the end, so if it does not fit, in another order and without.
+ * PAN_NO_TIGHT_RA=1 leaves the other order out (control). */
+static bool
+bi_solve(bi_context *ctx, struct lcra_state *l)
+{
+   if (ctx->arch != 9 || bifrost_no_copy_hints())
+      return lcra_solve(l, NULL);
+
+   void *mem = ralloc_context(NULL);
+   const size_t size = sizeof(l->solutions[0]) * l->node_count;
+   unsigned *forced = ralloc_memdup(mem, l->solutions, size);
+   const struct lcra_copies copies = bi_find_copies(ctx, mem);
+   bool success = lcra_solve(l, &copies);
+
+   if (!success && !bifrost_no_tight_ra()) {
+      memcpy(l->solutions, forced, size);
+      success = lcra_solve_tight(l, &copies);
+
+      if (!success) {
+         memcpy(l->solutions, forced, size);
+         success = lcra_solve_tight(l, NULL);
+      }
+   }
+
+   /* Last, because the choice of what to spill builds on it */
+   if (!success) {
+      memcpy(l->solutions, forced, size);
+      success = lcra_solve(l, NULL);
+   }
+
+   ralloc_free(mem);
+   return success;
 }
 
 static struct lcra_state *
@@ -547,6 +786,8 @@ bi_allocate_registers(bi_context *ctx, bool *success, bool full_regs)
    if (bifrost_debug & BIFROST_DBG_SPILL && !ctx->inputs->is_blend && (bifrost_debug & BIFROST_DBG_NOSSARA))
       default_affinity &= BITFIELD64_MASK(48) << 8;
 
+   bool contains_blend = false;
+
    bi_foreach_instr_global(ctx, ins) {
       bi_foreach_dest(ins, d)
          l->affinity[ins->dest[d].value] = default_affinity;
@@ -554,6 +795,8 @@ bi_allocate_registers(bi_context *ctx, bool *success, bool full_regs)
       /* Blend shaders expect the src colour to be in blend_src0_c0
        * through c3 */
       if (ins->op == BI_OPCODE_BLEND && !ctx->inputs->is_blend) {
+         contains_blend = true;
+
          assert(bi_is_ssa(ins->src[0]));
          l->solutions[ins->src[0].value] =
             bi_preload_reg(BI_PRELOAD_BLEND_SRC0_C0, ctx->arch);
@@ -591,7 +834,7 @@ bi_allocate_registers(bi_context *ctx, bool *success, bool full_regs)
       }
    }
 
-   bi_compute_interference(ctx, l, full_regs);
+   bi_compute_interference(ctx, l, full_regs, contains_blend);
 
    /* Coalesce register moves if we're allowed. We need to be careful due
     * to the restricted affinity induced by the blend shader ABI.
@@ -627,7 +870,7 @@ bi_allocate_registers(bi_context *ctx, bool *success, bool full_regs)
       }
    }
 
-   *success = lcra_solve(l);
+   *success = bi_solve(ctx, l);
 
    return l;
 }
@@ -973,6 +1216,9 @@ bi_lower_vector(bi_context *ctx, unsigned first_reg)
    unsigned *def_count = calloc(ctx->ssa_alloc, sizeof(*def_count));
    unsigned *use_count = calloc(ctx->ssa_alloc, sizeof(*use_count));
 
+   /* Values read by a blend colour or coverage input, see below */
+   BITSET_WORD *precoloured = BITSET_CALLOC(ctx->ssa_alloc);
+
    bi_foreach_instr_global(ctx, I) {
       bi_foreach_dest(I, d) {
          if (I->dest[d].type == BI_INDEX_NORMAL) {
@@ -981,8 +1227,13 @@ bi_lower_vector(bi_context *ctx, unsigned first_reg)
          }
       }
 
-      bi_foreach_ssa_src(I, s)
+      bi_foreach_ssa_src(I, s) {
          use_count[I->src[s].value]++;
+
+         if ((I->op == BI_OPCODE_BLEND && (s == 0 || s == 4)) ||
+             (I->op == BI_OPCODE_ATEST && s == 0))
+            BITSET_SET(precoloured, I->src[s].value);
+      }
    }
 
    bi_foreach_instr_global_safe(ctx, I) {
@@ -1014,17 +1265,7 @@ bi_lower_vector(bi_context *ctx, unsigned first_reg)
           * earlier, where it could clobber another precoloured node's value
           * before its consumer reads it. Keep the moves for those.
           */
-         bool precoloured = false;
-         bi_foreach_instr_global(ctx, U) {
-            bi_foreach_ssa_src(U, s) {
-               if (U->src[s].value != dest.value)
-                  continue;
-
-               if ((U->op == BI_OPCODE_BLEND && (s == 0 || s == 4)) ||
-                   (U->op == BI_OPCODE_ATEST && s == 0))
-                  precoloured = true;
-            }
-         }
+         const bool keep_moves = BITSET_TEST(precoloured, dest.value);
 
          bi_foreach_src(I, i) {
             if (bi_is_null(I->src[i]))
@@ -1032,7 +1273,7 @@ bi_lower_vector(bi_context *ctx, unsigned first_reg)
 
             /* Coalesce: let the producer write our register directly */
             bi_index src = I->src[i];
-            bi_instr *def = (!precoloured &&
+            bi_instr *def = (!keep_moves &&
                              src.type == BI_INDEX_NORMAL && src.offset == 0 &&
                              src.swizzle == BI_SWIZZLE_H01 && def_count &&
                              def_count[src.value] == 1 &&
@@ -1071,6 +1312,7 @@ bi_lower_vector(bi_context *ctx, unsigned first_reg)
    free(defs);
    free(def_count);
    free(use_count);
+   free(precoloured);
 
    /* After generating a pile of moves, clean up */
    bi_compute_liveness_ra(ctx);
@@ -1441,6 +1683,183 @@ compute_spill_cost(bi_context *ctx)
    ralloc_free(mctx);
 }
 
+/* The instructions of a shader, to try something and go back */
+struct bi_snapshot {
+   struct list_head *blocks;
+   unsigned ssa_alloc;
+};
+
+static void
+bi_copy_instrs(void *mem, struct list_head *to, struct list_head *from)
+{
+   list_inithead(to);
+
+   list_for_each_entry(bi_instr, I, from, link) {
+      /* The builder puts destinations and sources behind the instruction */
+      assert(I->dest == (bi_index *)&I[1] && I->src >= I->dest);
+      unsigned dests = I->src - I->dest;
+      size_t size = sizeof(*I) + (dests + I->nr_srcs) * sizeof(bi_index);
+      bi_instr *copy = ralloc_size(mem, size);
+
+      memcpy(copy, I, size);
+      copy->dest = (bi_index *)&copy[1];
+      copy->src = copy->dest + dests;
+      list_addtail(&copy->link, to);
+   }
+}
+
+static struct bi_snapshot
+bi_take_snapshot(bi_context *ctx, void *mem)
+{
+   struct bi_snapshot snap = {
+      .blocks = ralloc_array(mem, struct list_head, ctx->num_blocks),
+      .ssa_alloc = ctx->ssa_alloc,
+   };
+   unsigned i = 0;
+
+   bi_foreach_block(ctx, block)
+      bi_copy_instrs(mem, &snap.blocks[i++], &block->instructions);
+
+   return snap;
+}
+
+static void
+bi_restore_snapshot(bi_context *ctx, const struct bi_snapshot *snap)
+{
+   unsigned i = 0;
+
+   bi_foreach_block(ctx, block)
+      bi_copy_instrs(ctx, &block->instructions, &snap->blocks[i++]);
+
+   ctx->ssa_alloc = snap->ssa_alloc;
+}
+
+static bool
+bi_may_merge_halves(const bi_context *ctx)
+{
+   return ctx->arch == 9 && !ctx->inputs->is_blend &&
+          !bifrost_no_merge_halves();
+}
+
+/* Lower tied operands and vectors. SSA is broken from here on. Returns whether
+ * 16-bit scalars were merged. */
+static bool
+bi_prepare_allocation(bi_context *ctx, bool merge_halves)
+{
+   unsigned first_reg = bi_out_of_ssa(ctx);
+   bi_lower_vector(ctx, first_reg);
+
+   const bool merged = merge_halves && bi_may_merge_halves(ctx) &&
+                       bi_merge_halves(ctx, first_reg);
+
+   bi_coalesce_tied(ctx);
+   squeeze_index(ctx);
+   return merged;
+}
+
+/* One attempt with half the registers, and with that all the threads */
+static struct lcra_state *
+bi_try_full_threads(bi_context *ctx, bool merge_halves, bool *merged)
+{
+   bool success = false;
+   struct lcra_state *l;
+
+   *merged = bi_prepare_allocation(ctx, merge_halves);
+   l = bi_allocate_registers(ctx, &success, false);
+
+   if (!success) {
+      lcra_free(l);
+      return NULL;
+   }
+
+   ctx->info.work_reg_count = 32;
+   return l;
+}
+
+/*
+ * A few registers too many for all the threads: 16-bit scalars can share, see
+ * bi_pack_halves(). Only the allocator knows whether that is enough, so ask it
+ * after every pair. The shader is as before if it is not.
+ */
+static struct lcra_state *
+bi_try_packed(bi_context *ctx, const struct bi_snapshot *orig, void *mem)
+{
+   struct bi_snapshot snap = *orig;
+
+   /* Every pair costs an instruction, there is a point where it is too much */
+   for (unsigned pairs = 0; pairs < 12; ++pairs) {
+      bi_restore_snapshot(ctx, &snap);
+
+      if (!bi_pack_halves(ctx))
+         break;
+
+      snap = bi_take_snapshot(ctx, mem);
+      va_lower_split_64bit(ctx);
+      bi_compute_liveness_ssa(ctx);
+
+      unsigned demand = bi_calc_register_demand(ctx);
+      bool verbose = bifrost_debug & BIFROST_DBG_VERBOSE;
+
+      if (verbose) {
+         fprintf(stderr, "\npacked %u pairs, demand=%u\n", pairs + 1, demand);
+         bi_print_shader(ctx, stderr);
+      }
+
+      if (demand > BI_MAX_REGS / 2)
+         continue;
+
+      bool merged;
+      struct lcra_state *l = bi_try_full_threads(ctx, true, &merged);
+      if (l)
+         return l;
+
+      if (verbose)
+         fprintf(stderr, "\ndoes not fit\n");
+   }
+
+   bi_restore_snapshot(ctx, orig);
+   va_lower_split_64bit(ctx);
+   bi_compute_liveness_ssa(ctx);
+   bi_prepare_allocation(ctx, true);
+   return NULL;
+}
+
+/*
+ * There are registers enough, or bi_spill_ssa() made sure of it, but vectors and
+ * fixed registers do not leave a place for everything. bi_spill_register() then
+ * loads a value again in front of every instruction that reads it. So start over
+ * and let bi_spill_ssa() leave some registers free, it keeps what it loads.
+ * Returns NULL if that does not help; the shader has to be restored then.
+ */
+static struct lcra_state *
+bi_try_spill_more(bi_context *ctx, const struct bi_snapshot *orig,
+                  unsigned demand, unsigned *spill_count)
+{
+   const unsigned base = *spill_count;
+
+   for (unsigned limit = BI_MAX_REGS - 4; limit >= BI_MAX_REGS - 16; limit -= 4) {
+      if (demand <= limit)
+         continue;
+
+      bi_restore_snapshot(ctx, orig);
+      va_lower_split_64bit(ctx);
+      bi_compute_liveness_ssa(ctx);
+      bi_spill_ssa(ctx, limit);
+      *spill_count = ALIGN_POT(base + bi_lower_spill(ctx, base), 16);
+      bi_prepare_allocation(ctx, true);
+
+      bool success = false;
+      struct lcra_state *l = bi_allocate_registers(ctx, &success, true);
+      if (success)
+         return l;
+
+      lcra_free(l);
+   }
+
+   *spill_count = base;
+   return NULL;
+}
+
 void
 bi_register_allocate(bi_context *ctx)
 {
@@ -1452,8 +1871,22 @@ bi_register_allocate(bi_context *ctx)
    /* Number of bytes of memory we've spilled into */
    unsigned spill_count = ctx->info.tls_size;
 
+   const bool may_pack = ctx->arch == 9 && !ctx->inputs->is_blend &&
+                         !(bifrost_debug & BIFROST_DBG_NOSSARA) &&
+                         !bifrost_no_pack_halves();
+   void *snap_ctx = may_pack ? ralloc_context(NULL) : NULL;
+   struct bi_snapshot orig = {0};
+
+   if (bi_may_merge_halves(ctx))
+      bi_narrow_lane_reads(ctx);
+
+   if (may_pack)
+      orig = bi_take_snapshot(ctx, snap_ctx);
+
    if (ctx->arch >= 9)
       va_lower_split_64bit(ctx);
+
+   unsigned register_demand = 0;
 
    /* get estimate of register demand (must be done in SSA form)
     * and do a preliminary spill; this doesn't have to be perfect,
@@ -1469,7 +1902,8 @@ bi_register_allocate(bi_context *ctx)
       if (verbose) {
          bi_print_shader(ctx, stderr);
       }
-      unsigned register_demand = bi_calc_register_demand(ctx);
+      register_demand = bi_calc_register_demand(ctx);
+      ctx->info.register_demand = register_demand;
       if (register_demand > regs_to_use) {
          /* spill registers if we can */
          if (ctx->inputs->is_blend)
@@ -1492,27 +1926,81 @@ bi_register_allocate(bi_context *ctx)
       }
    }
 
-   /* Lower tied operands. SSA is broken from here on. */
-   unsigned first_reg = bi_out_of_ssa(ctx);
-   bi_lower_vector(ctx, first_reg);
-   bi_coalesce_tied(ctx);
-   squeeze_index(ctx);
-
    /* Try with reduced register pressure to improve thread count */
    if (ctx->arch >= 7) {
-      l = bi_allocate_registers(ctx, &success, false);
+      /* The demand is an estimate from before the shader is lowered for the
+       * allocator, so some shaders fit that seem to need far more: up to 48 in
+       * 29,000 shaders of three games, up to 40 with bi_pack_halves().
+       */
+      const bool in_reach = register_demand <= BI_MAX_REGS / 2 + 16;
+      const bool pack_in_reach = register_demand <= BI_MAX_REGS / 2 + 10;
 
-      if (success) {
-         ctx->info.work_reg_count = 32;
-      } else {
-         lcra_free(l);
-         l = NULL;
+      bool merged = false;
+
+      if (in_reach || !may_pack)
+         l = bi_try_full_threads(ctx, true, &merged);
+      else
+         bi_prepare_allocation(ctx, true);
+
+      /* A merged value takes no more registers, but it is live for longer in one
+       * place. In a tight spot that can be the harder puzzle. */
+      const bool again = !l && merged && may_pack &&
+                         register_demand <= BI_MAX_REGS / 2 + 2;
+      if (again) {
+         bi_restore_snapshot(ctx, &orig);
+         va_lower_split_64bit(ctx);
+         bi_compute_liveness_ssa(ctx);
+         l = bi_try_full_threads(ctx, false, &merged);
       }
+
+      if (!l && may_pack && pack_in_reach) {
+         l = bi_try_packed(ctx, &orig, snap_ctx);
+      } else if (!l && again) {
+         bi_restore_snapshot(ctx, &orig);
+         va_lower_split_64bit(ctx);
+         bi_compute_liveness_ssa(ctx);
+         bi_prepare_allocation(ctx, true);
+      }
+
+      success = l != NULL;
+
+      if (!success && ctx->inputs->full_threads_only) {
+         ctx->info.work_reg_count = BI_MAX_REGS;
+         ctx->info.gave_up = true;
+         ralloc_free(snap_ctx);
+         return;
+      }
+   } else {
+      bi_prepare_allocation(ctx, true);
    }
 
    /* Otherwise, use the register file and spill until we succeed */
    while (!success && ((iter_count++) < max_iters)) {
       l = bi_allocate_registers(ctx, &success, true);
+
+      if (!success && iter_count == 1 && may_pack && !bifrost_no_tight_ra()) {
+         unsigned count = ctx->info.tls_size;
+         struct lcra_state *better =
+            bi_try_spill_more(ctx, &orig, register_demand, &count);
+
+         if (better) {
+            lcra_free(l);
+            l = better;
+            success = true;
+            spill_count = count;
+         } else {
+            /* Back to where this attempt was */
+            bi_restore_snapshot(ctx, &orig);
+            va_lower_split_64bit(ctx);
+            bi_compute_liveness_ssa(ctx);
+            if (register_demand > BI_MAX_REGS) {
+               bi_spill_ssa(ctx, BI_MAX_REGS);
+               bi_lower_spill(ctx, ctx->info.tls_size);
+            }
+            /* bi_spill_register() has more to choose from without */
+            bi_prepare_allocation(ctx, false);
+         }
+      }
 
       if (success) {
          ctx->info.work_reg_count = BI_MAX_REGS;
@@ -1538,6 +2026,7 @@ bi_register_allocate(bi_context *ctx)
       }
    }
 
+   ralloc_free(snap_ctx);
    compute_spill_cost(ctx);
 
    assert(success);

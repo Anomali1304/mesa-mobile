@@ -2346,6 +2346,8 @@ radv_GetQueryPoolResults(VkDevice _device, VkQueryPool queryPool, uint32_t first
                WRITE_DEST(src32[12]);
          }
 
+         dest = (char *)data + util_bitcount(pool->vk.encode_feedback_flags) *
+                ((flags & VK_QUERY_RESULT_64_BIT) ? 8 : 4);
          if (flags & VK_QUERY_RESULT_WITH_STATUS_BIT_KHR)
             WRITE_DEST(available);
 
@@ -2488,17 +2490,21 @@ radv_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uin
     */
    cmd_buffer->state.flush_bits |= cmd_buffer->state.pending_query_flush_bits;
 
+   const VkAddressCopyFlagsKHR copy_flags = radv_get_copy_flags_from_bo(pool->bo);
+
+   radv_cs_add_buffer(device->ws, cmd_buffer->cs->b, pool->bo);
+
    radv_suspend_conditional_rendering(cmd_buffer);
    radv_meta_begin(cmd_buffer);
 
-   flush_bits |= radv_fill_buffer(cmd_buffer, pool->bo, radv_buffer_get_va(pool->bo) + firstQuery * pool->stride,
-                                  queryCount * pool->stride, value, true);
+   flush_bits |= radv_fill_memory(cmd_buffer, radv_buffer_get_va(pool->bo) + firstQuery * pool->stride,
+                                  queryCount * pool->stride, value, copy_flags, true);
 
    if (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS ||
        (pool->vk.query_type == VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT && pdev->info.gfx_level >= GFX11)) {
-      flush_bits |= radv_fill_buffer(cmd_buffer, pool->bo,
-                                     radv_buffer_get_va(pool->bo) + pool->availability_offset + firstQuery * 4,
-                                     queryCount * 4, 0, true);
+      flush_bits |=
+         radv_fill_memory(cmd_buffer, radv_buffer_get_va(pool->bo) + pool->availability_offset + firstQuery * 4,
+                          queryCount * 4, 0, copy_flags, true);
    }
 
    radv_meta_end(cmd_buffer);
@@ -2684,14 +2690,7 @@ radv_CmdWriteTimestamp2(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 sta
    radv_cs_add_buffer(device->ws, cs->b, pool->bo);
 
    if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
-      if (pdev->drirc.debug.flush_before_timestamp_write) {
-         radv_sdma_emit_nop(device, cs);
-      }
-
-      for (unsigned i = 0; i < num_queries; ++i, query_va += pool->stride) {
-         radeon_check_space(device->ws, cs->b, 3);
-         ac_emit_sdma_write_timestamp(cs->b, pdev->info.sdma_ip_version, query_va);
-      }
+      radv_sdma_write_timestamp(device, cs, num_queries, query_va, pool->stride);
       return;
    }
 
@@ -2744,8 +2743,6 @@ radv_CmdWriteAccelerationStructuresPropertiesKHR(VkCommandBuffer commandBuffer, 
 
    radv_emit_cache_flush(cmd_buffer, false);
 
-   ASSERTED unsigned cdw_max = radeon_check_space(device->ws, cs->b, 6 * accelerationStructureCount);
-
    for (uint32_t i = 0; i < accelerationStructureCount; ++i) {
       VK_FROM_HANDLE(vk_acceleration_structure, accel_struct, pAccelerationStructures[i]);
       uint64_t va = vk_acceleration_structure_get_va(accel_struct);
@@ -2767,11 +2764,13 @@ radv_CmdWriteAccelerationStructuresPropertiesKHR(VkCommandBuffer commandBuffer, 
          UNREACHABLE("Unhandle accel struct query type.");
       }
 
+      ASSERTED unsigned cdw_max = radeon_check_space(device->ws, cs->b, 6);
+
       ac_emit_cp_copy_data(cs->b, COPY_DATA_SRC_MEM, COPY_DATA_DST_MEM, va, query_va,
                            AC_CP_COPY_DATA_WR_CONFIRM | AC_CP_COPY_DATA_COUNT_SEL, false);
 
+      assert(cs->b->cdw <= cdw_max);
+
       query_va += pool->stride;
    }
-
-   assert(cs->b->cdw <= cdw_max);
 }

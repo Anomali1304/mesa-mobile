@@ -11,12 +11,15 @@
 #include "util/hash_table.h"
 #include "util/ralloc.h"
 #include "util/rounding.h"
+#include "util/u_debug.h"
 #include "util/u_framebuffer.h"
 #include "util/u_pack_color.h"
 #include "pan_bo.h"
 #include "pan_context.h"
 #include "pan_trace.h"
 #include "pan_util.h"
+
+DEBUG_GET_ONCE_BOOL_OPTION(pan_keep_msrtt_zs, "PAN_KEEP_MSRTT_ZS", false)
 
 #define foreach_batch(ctx, idx)                                                \
    BITSET_FOREACH_SET(idx, ctx->batches.active, PAN_MAX_BATCHES)
@@ -624,6 +627,7 @@ panfrost_batch_to_fb_info(const struct panfrost_batch *batch,
       memcpy(rts[i].swizzle, id_swz, sizeof(rts[i].swizzle));
       fb->rts[i].crc_state = &prsrc->crc_state;
       fb->rts[i].view = &rts[i];
+      fb->rts[i].yuv_full_range = surf->yuv_full_range;
 
       /* Preload if the RT is read or updated */
       if (!(batch->clear & mask) &&
@@ -762,6 +766,96 @@ panfrost_emit_tile_map(struct panfrost_batch *batch, struct pan_fb_info *fb)
    }
 }
 
+/* Load and store the depth/stencil buffer of a framebuffer that renders to a
+ * texture with EXT_multisampled_render_to_texture only if somebody needs it.
+ *
+ * It has 4 or more samples, no AFBC, and can be much larger than what is drawn:
+ * Skia can use a 2048x2048x4 mask with stencil, which took 5 of 6 GPU cycles
+ * of the frames of an Android app. Nobody tells us that it is done with it:
+ * Skia never calls glInvalidateFramebuffer() for the stencil.
+ *
+ * The extension says that "after such a resolve, the contents of the
+ * multisample buffer become undefined", but ARM's driver keeps them, so apps
+ * may rely on it. Stop storing only after a number of batches that all started
+ * by clearing it, and never again once an app continued without a clear or
+ * read it: panfrost_create_sampler_view() sees shaders and blits.
+ */
+#define PAN_MSRTT_ZS_CLEARED_BATCHES 4
+
+static void
+panfrost_batch_msrtt_zs(struct panfrost_batch *batch, struct pan_fb_info *fb)
+{
+   const struct pipe_surface *zs = &batch->key.zsbuf;
+   const struct pipe_surface *color = &batch->key.cbufs[0];
+
+   if (!zs->texture || !batch->key.nr_cbufs || !color->texture ||
+       color->nr_samples <= MAX2(color->texture->nr_samples, 1) ||
+       zs->level || zs->first_layer || zs->last_layer)
+      return;
+
+   struct panfrost_resource *rsrc = pan_resource(zs->texture);
+   const struct util_format_description *desc =
+      util_format_description(rsrc->base.format);
+
+   /* Only a multisampled storage: an attachment with a single sample gets the
+    * resolved depth. */
+   if (rsrc->base.nr_samples <= 1 || rsrc->separate_stencil ||
+       (rsrc->base.bind & PAN_BIND_SHARED_MASK))
+      return;
+
+   if ((batch->clear | batch->draws) & PIPE_CLEAR_DEPTH)
+      rsrc->msrtt_zs.depth_written = true;
+
+   if (batch->clear & PIPE_CLEAR_DEPTH)
+      rsrc->msrtt_zs.depth = batch->clear_depth;
+   if (batch->clear & PIPE_CLEAR_STENCIL)
+      rsrc->msrtt_zs.stencil = batch->clear_stencil;
+
+   /* A stencil renderbuffer has a depth component that nobody can see */
+   if (!rsrc->msrtt_zs.depth_written)
+      fb->zs.preload.z = false;
+
+   unsigned needed = 0;
+   if (util_format_has_depth(desc) && rsrc->msrtt_zs.depth_written)
+      needed |= PIPE_CLEAR_DEPTH;
+   if (util_format_has_stencil(desc))
+      needed |= PIPE_CLEAR_STENCIL;
+
+   const bool cleared = (batch->clear & needed) == needed;
+
+   if (!cleared && rsrc->msrtt_zs.dropped) {
+      /* The app does want the contents. They are gone, use the last clear
+       * value this time and keep them from now on. */
+      rsrc->msrtt_zs.keep = true;
+
+      if (!fb->zs.clear.z) {
+         fb->zs.clear.z = needed & PIPE_CLEAR_DEPTH;
+         fb->zs.clear_value.depth = rsrc->msrtt_zs.depth;
+         fb->zs.preload.z = false;
+      }
+      if (!fb->zs.clear.s) {
+         fb->zs.clear.s = needed & PIPE_CLEAR_STENCIL;
+         fb->zs.clear_value.stencil = rsrc->msrtt_zs.stencil;
+         fb->zs.preload.s = false;
+      }
+   }
+
+   if (cleared)
+      rsrc->msrtt_zs.cleared = MIN2(rsrc->msrtt_zs.cleared + 1, UINT8_MAX);
+   else
+      rsrc->msrtt_zs.cleared = 0;
+
+   rsrc->msrtt_zs.dropped =
+      !rsrc->msrtt_zs.keep &&
+      rsrc->msrtt_zs.cleared > PAN_MSRTT_ZS_CLEARED_BATCHES &&
+      !debug_get_option_pan_keep_msrtt_zs();
+
+   if (rsrc->msrtt_zs.dropped) {
+      fb->zs.discard.z = true;
+      fb->zs.discard.s = true;
+   }
+}
+
 static void
 panfrost_batch_submit(struct panfrost_context *ctx,
                       struct panfrost_batch *batch)
@@ -804,13 +898,16 @@ panfrost_batch_submit(struct panfrost_context *ctx,
    struct pan_image_view rts[8], zs, s;
 
    panfrost_batch_to_fb_info(batch, &fb, rts, &zs, &s, false);
+   panfrost_batch_msrtt_zs(batch, &fb);
    panfrost_emit_tile_map(batch, &fb);
 
    ret = screen->vtbl.submit_batch(batch, &fb);
    if (ret)
       mesa_loge("panfrost_batch_submit failed: %d\n", ret);
 
-   if (pan_device(ctx->base.screen)->arch >= 10)
+   if (pan_device(ctx->base.screen)->arch >= 10 &&
+       (u_trace_has_points(&batch->trace) ||
+        u_trace_should_process(&ctx->trace_context)))
       u_trace_flush(&batch->trace, NULL, U_TRACE_FRAME_UNKNOWN, false);
 
    /* We must reset the damage info of our render targets here even

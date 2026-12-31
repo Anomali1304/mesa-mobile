@@ -108,7 +108,7 @@ preprocess_gfx_sequences(struct anv_cmd_buffer *cmd_buffer,
 
    struct anv_dgc_gfx_params *params;
    struct anv_state push_data_state =
-      genX(simple_shader_alloc_push)(&simple_state, sizeof(*params));
+      anv_simple_shader_alloc_push(&simple_state, sizeof(*params));
    if (push_data_state.map == NULL)
       return NULL;
    params = push_data_state.map;
@@ -141,15 +141,15 @@ preprocess_gfx_sequences(struct anv_cmd_buffer *cmd_buffer,
       .cmd_prolog_size = layout->cmd_prolog_size,
       .data_prolog_size = layout->data_prolog_size,
 
-      .state_addr = anv_address_physical(
+      .state_addr = anv_address_physical(cmd_buffer->device->info,
          anv_cmd_buffer_temporary_state_address(cmd_buffer, gfx_state_state)),
 
-      .const_addr = anv_address_physical(
+      .const_addr = anv_address_physical(cmd_buffer->device->info,
          anv_cmd_buffer_temporary_state_address(
             cmd_buffer, push_constants_state)),
       .const_size = gfx->base->push_constants_client_size,
 
-      .driver_const_addr = anv_address_physical(
+      .driver_const_addr = anv_address_physical(cmd_buffer->device->info,
          anv_address_add(
             anv_cmd_buffer_temporary_state_address(
                cmd_buffer, push_constants_state),
@@ -210,7 +210,7 @@ postprocess_gfx_sequences(struct anv_cmd_buffer *cmd_buffer,
 
    struct anv_dgc_gfx_params *params;
    struct anv_state push_data_state =
-      genX(simple_shader_alloc_push)(&simple_state, sizeof(*params));
+      anv_simple_shader_alloc_push(&simple_state, sizeof(*params));
    if (push_data_state.map == NULL)
       return NULL;
    params = push_data_state.map;
@@ -227,7 +227,9 @@ postprocess_gfx_sequences(struct anv_cmd_buffer *cmd_buffer,
 
       .data_prolog_size = layout->data_prolog_size,
 
-      .flags = gfx->att_states.offset,
+      .fs_color_offset = gfx->att_states.offset,
+      .fs_color_map = anv_get_fs_color_map(&cmd_buffer->vk.dynamic_graphics_state.cal,
+                                           gfx->color_att_count),
    };
 
    genX(emit_simple_shader_dispatch)(&simple_state,
@@ -348,7 +350,7 @@ preprocess_cs_sequences(struct anv_cmd_buffer *cmd_buffer,
          write_driver_cs_2_values(&walker, cmd_buffer);
 
       uint32_t cs_walker_dws[GENX(COMPUTE_WALKER_2_length)];
-      GENX(COMPUTE_WALKER_2_pack)(NULL, cs_walker_dws, &walker);
+      GENX(COMPUTE_WALKER_2_pack)(&cmd_buffer->batch, cs_walker_dws, &walker);
       merge_state(cs_desc.gfx350.compute_walker_2, cs_walker_dws);
 #endif
    } else {
@@ -362,7 +364,7 @@ preprocess_cs_sequences(struct anv_cmd_buffer *cmd_buffer,
          write_driver_cs_values(&walker, cmd_buffer);
 
       uint32_t cs_walker_dws[GENX(COMPUTE_WALKER_length)];
-      GENX(COMPUTE_WALKER_pack)(NULL, cs_walker_dws, &walker);
+      GENX(COMPUTE_WALKER_pack)(&cmd_buffer->batch, cs_walker_dws, &walker);
       merge_state(cs_desc.gfx125.compute_walker, cs_walker_dws);
    }
 #else
@@ -406,7 +408,7 @@ preprocess_cs_sequences(struct anv_cmd_buffer *cmd_buffer,
    genX(emit_simple_shader_init)(&state);
 
    struct anv_state push_data_state =
-      genX(simple_shader_alloc_push)(&state, sizeof(struct anv_dgc_cs_params));
+      anv_simple_shader_alloc_push(&state, sizeof(struct anv_dgc_cs_params));
    if (push_data_state.map == NULL)
       return NULL;
 
@@ -431,27 +433,31 @@ preprocess_cs_sequences(struct anv_cmd_buffer *cmd_buffer,
       .data_prolog_size = layout->data_prolog_size,
 
       .layout_addr = anv_address_physical(
+         cmd_buffer->device->info,
          anv_cmd_buffer_temporary_state_address(cmd_buffer, layout_state)),
 
       .indirect_set_addr = indirect_set ?
-                           anv_address_physical((struct anv_address) {
-                                 .bo = indirect_set->bo }) :
+                           anv_address_physical(cmd_buffer->device->info,
+                                                (struct anv_address) {
+                                                   .bo = indirect_set->bo
+                                                }) :
                            anv_address_physical(
+                              cmd_buffer->device->info,
                               anv_cmd_buffer_temporary_state_address(
                                  cmd_buffer, cs_desc_state)),
 
-      .interface_descriptor_data_addr = anv_address_physical(
+      .interface_descriptor_data_addr = anv_address_physical(cmd_buffer->device->info,
          anv_address_add(
             anv_cmd_buffer_temporary_state_address(cmd_buffer, cs_desc_state),
             offsetof(struct anv_dgc_cs_descriptor,
                      gfx9.interface_descriptor_data))),
 
-      .const_addr = anv_address_physical(
+      .const_addr = anv_address_physical(cmd_buffer->device->info,
          anv_cmd_buffer_temporary_state_address(cmd_buffer,
                                                 push_constants_state)),
       .const_size = bind_state->push_constants_client_size,
 
-      .driver_const_addr = anv_address_physical(
+      .driver_const_addr = anv_address_physical(cmd_buffer->device->info,
          anv_address_add(
             anv_cmd_buffer_temporary_state_address(cmd_buffer,
                                                    push_constants_state),
@@ -497,7 +503,8 @@ postprocess_cs_sequences(struct anv_cmd_buffer *cmd_buffer,
    };
    write_driver_cs_values(&walker, cmd_buffer);
 
-   GENX(COMPUTE_WALKER_pack)(NULL, cs_state->gfx125.compute_walker, &walker);
+   GENX(COMPUTE_WALKER_pack)(&cmd_buffer->batch,
+                             cs_state->gfx125.compute_walker, &walker);
 #else
    struct GENX(INTERFACE_DESCRIPTOR_DATA) idd = {
       .BindingTablePointer =
@@ -532,7 +539,7 @@ postprocess_cs_sequences(struct anv_cmd_buffer *cmd_buffer,
    genX(emit_simple_shader_init)(&state);
 
    struct anv_state push_data_state =
-      genX(simple_shader_alloc_push)(&state, sizeof(struct anv_dgc_cs_params));
+      anv_simple_shader_alloc_push(&state, sizeof(struct anv_dgc_cs_params));
    if (push_data_state.map == NULL)
       return NULL;
 
@@ -556,6 +563,7 @@ postprocess_cs_sequences(struct anv_cmd_buffer *cmd_buffer,
       .data_stride = layout->cs_layout.indirect_set.data_offset,
 
       .indirect_set_addr = anv_address_physical(
+         cmd_buffer->device->info,
          anv_cmd_buffer_temporary_state_address(
             cmd_buffer, cs_state_state)),
    };
@@ -623,7 +631,10 @@ preprocess_rt_sequences(struct anv_cmd_buffer *cmd_buffer,
       .Flags              = RT_DEPTH_TEST_LESS_EQUAL,
       .SWStackSize        = rt_state->scratch.layout.sw_stack_size / 64,
    };
-   GENX(RT_DISPATCH_GLOBALS_pack)(NULL, rtdg_state.map, &rtdg);
+   GENX(RT_DISPATCH_GLOBALS_pack)(&cmd_buffer->batch, rtdg_state.map, &rtdg);
+#if GFX_VERx10 >= 350
+   anv_rt_apply_ksp64_handler(device, rtdg_state.map);
+#endif
 
    const uint32_t cw_state_size =
          4 * (device->physical->uses_efficient_64bit ?
@@ -688,7 +699,7 @@ preprocess_rt_sequences(struct anv_cmd_buffer *cmd_buffer,
             },
          },
       };
-      GENX(COMPUTE_WALKER_2_pack)(NULL, compute_walker_state.map, &cw);
+      GENX(COMPUTE_WALKER_2_pack)(&cmd_buffer->batch, compute_walker_state.map, &cw);
 #endif
    } else {
       struct GENX(COMPUTE_WALKER) cw = {
@@ -719,7 +730,7 @@ preprocess_rt_sequences(struct anv_cmd_buffer *cmd_buffer,
             },
          },
       };
-      GENX(COMPUTE_WALKER_pack)(NULL, compute_walker_state.map, &cw);
+      GENX(COMPUTE_WALKER_pack)(&cmd_buffer->batch, compute_walker_state.map, &cw);
    }
 
    /**/
@@ -741,8 +752,7 @@ preprocess_rt_sequences(struct anv_cmd_buffer *cmd_buffer,
    genX(emit_simple_shader_init)(&state);
 
    struct anv_state push_data_state =
-      genX(simple_shader_alloc_push)(&state,
-                                     sizeof(struct anv_dgc_rt_params));
+      anv_simple_shader_alloc_push(&state, sizeof(struct anv_dgc_rt_params));
    if (push_data_state.map == NULL)
       return NULL;
 
@@ -767,21 +777,25 @@ preprocess_rt_sequences(struct anv_cmd_buffer *cmd_buffer,
       .data_prolog_size = layout->data_prolog_size,
 
       .layout_addr = anv_address_physical(
+         cmd_buffer->device->info,
          anv_cmd_buffer_temporary_state_address(cmd_buffer, layout_state)),
 
       .compute_walker_addr = anv_address_physical(
+         cmd_buffer->device->info,
          anv_cmd_buffer_temporary_state_address(
             cmd_buffer, compute_walker_state)),
 
       .rtdg_global_addr = anv_address_physical(
+         cmd_buffer->device->info,
          anv_cmd_buffer_temporary_state_address(cmd_buffer, rtdg_state)),
 
       .const_addr = anv_address_physical(
+         cmd_buffer->device->info,
          anv_cmd_buffer_temporary_state_address(cmd_buffer,
                                                 push_constants_state)),
       .const_size = bind_state->push_constants_client_size,
 
-      .driver_const_addr = anv_address_physical(
+      .driver_const_addr = anv_address_physical(cmd_buffer->device->info,
          anv_address_add(
             anv_cmd_buffer_temporary_state_address(cmd_buffer,
                                                    push_constants_state),
@@ -925,9 +939,9 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
             cmd_buffer, cmd_buffer, layout, pGeneratedCommandsInfo,
             ANV_INTERNAL_KERNEL_DGC_GFX_FRAGMENT);
       } else if (device->physical->uses_efficient_64bit) {
-         /* Efficient 64bit uses a push constant dword for the render target
-          * surface states. We only know the render targets at this point so
-          * we need a postprocess shader here.
+         /* Efficient 64bit uses push constants for the render target surface
+          * states and their mapping. These are known at execution time, so
+          * update the preprocessed constants here.
           */
          postprocess_gfx_sequences(cmd_buffer, layout, indirect_set,
                                    pGeneratedCommandsInfo);
@@ -942,7 +956,8 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
                             .ForceWriteCompletionCheck = true,
 #endif
                             .Address = anv_address_add(
-                               anv_address_from_u64(pGeneratedCommandsInfo->preprocessAddress),
+                               anv_address_from_u64(cmd_buffer->device->info,
+                                                    pGeneratedCommandsInfo->preprocessAddress),
                                GENX(MI_STORE_DATA_IMM_ImmediateData_start) / 8)) +
             GENX(MI_STORE_DATA_IMM_ImmediateData_start) / 8;
       }
@@ -958,7 +973,8 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
 
       if (pGeneratedCommandsInfo->sequenceCountAddress != 0) {
          struct anv_address seq_count_addr =
-            anv_address_from_u64(pGeneratedCommandsInfo->sequenceCountAddress);
+            anv_address_from_u64(cmd_buffer->device->info,
+                                 pGeneratedCommandsInfo->sequenceCountAddress);
 
          const uint32_t mocs = anv_mocs_for_address(device, &seq_count_addr);
          mi_builder_set_mocs(&b, mocs);
@@ -968,6 +984,8 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
 
       if (cmd_buffer->state.conditional_render_enabled)
          genX(cmd_emit_conditional_render_predicate)(cmd_buffer);
+
+      bool apply_pipe_flushes = false;
 
 #if GFX_VER == 9
       /* Gfx9 has a VF cache issues (only considers the bottom 32bit of the VF
@@ -981,7 +999,7 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
                                 VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
                                 ANV_PIPE_VF_CACHE_INVALIDATE_BIT,
                                 "Gfx9 VF cache inval pre dgc exec");
-      genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
+      apply_pipe_flushes = true;
 #endif
 
       /* If a shader runs, flush the data to make it visible to CS. */
@@ -993,7 +1011,7 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
                                    ANV_PIPE_CONSTANT_CACHE_INVALIDATE_BIT |
                                    ANV_PIPE_CS_STALL_BIT,
                                    "after generated commands");
-         genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
+         apply_pipe_flushes = true;
       }
 
 #if GFX_VER >= 35
@@ -1001,15 +1019,22 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
          /* Unfortunately we need a TOP wait, the push constant data could
           * be gathered by prerasterization shader and cached at the point,
           * even if only used by a later fragment shader. We only need to
-          * invalidate the constant cache.
+          * invalidate the constant cache before executing generated commands.
+          * Use a CS stall to force a PIPE_CONTROL barrier before the generated
+          * commands read the updated data.
           */
          anv_add_pending_pipe_bits(cmd_buffer,
                                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
                                    VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
-                                   ANV_PIPE_CONSTANT_CACHE_INVALIDATE_BIT,
+                                   ANV_PIPE_CONSTANT_CACHE_INVALIDATE_BIT |
+                                   ANV_PIPE_CS_STALL_BIT,
                                    "efficient 64bit postprocess");
+         apply_pipe_flushes = true;
       }
 #endif
+
+      if (apply_pipe_flushes)
+         genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
 
 #if GFX_VER >= 12
       /* Prior to Gfx12 we cannot disable the CS prefetch but it doesn't matter
@@ -1023,7 +1048,8 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
 
       /* Jump into the process buffer */
       struct anv_address cmd_addr =
-         anv_address_from_u64(pGeneratedCommandsInfo->preprocessAddress);
+         anv_address_from_u64(cmd_buffer->device->info,
+                              pGeneratedCommandsInfo->preprocessAddress);
       anv_batch_emit(&cmd_buffer->batch, GENX(MI_BATCH_BUFFER_START), bbs) {
          bbs.AddressSpaceIndicator   = ASI_PPGTT;
          bbs.SecondLevelBatchBuffer  = Firstlevelbatch;
@@ -1037,10 +1063,10 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
        */
       struct anv_address return_addr = anv_batch_current_address(&cmd_buffer->batch);
       if (params) {
-         params->return_addr = anv_address_physical(return_addr);
+         params->return_addr = anv_address_physical(cmd_buffer->device->info, return_addr);
       } else {
          assert(return_addr_loc);
-         *return_addr_loc = anv_address_physical(return_addr);
+         *return_addr_loc = anv_address_physical(cmd_buffer->device->info, return_addr);
       }
 
       if (pGeneratedCommandsInfo->sequenceCountAddress != 0)
@@ -1048,7 +1074,7 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
 
       /* Dirty the bits affected by the executed commands */
       if (layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_IB))
-         cmd_buffer->state.gfx.dirty |= ANV_CMD_DIRTY_INDEX_BUFFER;
+         anv_cmd_buffer_dirty_gfx(cmd_buffer, ANV_CMD_DIRTY_INDEX_BUFFER, "dgc ib");
       if (layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_VB))
           cmd_buffer->state.gfx.vb_dirty |= ~0;
       if (layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_PC))
@@ -1066,7 +1092,8 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
 
       if (pGeneratedCommandsInfo->sequenceCountAddress != 0) {
          struct anv_address seq_count_addr =
-            anv_address_from_u64(pGeneratedCommandsInfo->sequenceCountAddress);
+            anv_address_from_u64(cmd_buffer->device->info,
+                                 pGeneratedCommandsInfo->sequenceCountAddress);
 
          const uint32_t mocs = anv_mocs_for_address(device, &seq_count_addr);
          mi_builder_set_mocs(&b, mocs);
@@ -1128,7 +1155,8 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
                             .ForceWriteCompletionCheck = true,
 #endif
                             .Address = anv_address_add(
-                               anv_address_from_u64(pGeneratedCommandsInfo->preprocessAddress),
+                               anv_address_from_u64(cmd_buffer->device->info,
+                                                    pGeneratedCommandsInfo->preprocessAddress),
                                GENX(MI_STORE_DATA_IMM_ImmediateData_start) / 8)) +
             GENX(MI_STORE_DATA_IMM_ImmediateData_start) / 8;
       }
@@ -1169,7 +1197,8 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
 
       /* Jump into the process buffer */
       struct anv_address cmd_addr =
-         anv_address_from_u64(pGeneratedCommandsInfo->preprocessAddress);
+         anv_address_from_u64(cmd_buffer->device->info,
+                              pGeneratedCommandsInfo->preprocessAddress);
       anv_batch_emit(&cmd_buffer->batch, GENX(MI_BATCH_BUFFER_START), bbs) {
          bbs.AddressSpaceIndicator   = ASI_PPGTT;
          bbs.SecondLevelBatchBuffer  = Firstlevelbatch;
@@ -1182,10 +1211,10 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
        */
       struct anv_address return_addr = anv_batch_current_address(&cmd_buffer->batch);
       if (params) {
-         params->return_addr = anv_address_physical(return_addr);
+         params->return_addr = anv_address_physical(cmd_buffer->device->info, return_addr);
       } else {
          assert(return_addr_loc);
-         *return_addr_loc = anv_address_physical(return_addr);
+         *return_addr_loc = anv_address_physical(cmd_buffer->device->info, return_addr);
       }
 
       if (pGeneratedCommandsInfo->sequenceCountAddress != 0)
@@ -1217,7 +1246,8 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
 
       if (pGeneratedCommandsInfo->sequenceCountAddress != 0) {
          struct anv_address seq_count_addr =
-            anv_address_from_u64(pGeneratedCommandsInfo->sequenceCountAddress);
+            anv_address_from_u64(cmd_buffer->device->info,
+                                 pGeneratedCommandsInfo->sequenceCountAddress);
 
          const uint32_t mocs = anv_mocs_for_address(device, &seq_count_addr);
          mi_builder_set_mocs(&b, mocs);
@@ -1250,7 +1280,8 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
                             GENX(MI_STORE_DATA_IMM),
                             .ForceWriteCompletionCheck = true,
                             .Address = anv_address_add(
-                               anv_address_from_u64(pGeneratedCommandsInfo->preprocessAddress),
+                               anv_address_from_u64(cmd_buffer->device->info,
+                                                    pGeneratedCommandsInfo->preprocessAddress),
                                GENX(MI_STORE_DATA_IMM_ImmediateData_start) / 8)) +
             GENX(MI_STORE_DATA_IMM_ImmediateData_start) / 8;
       }
@@ -1284,7 +1315,8 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
 
       /* Jump into the process buffer */
       struct anv_address cmd_addr =
-         anv_address_from_u64(pGeneratedCommandsInfo->preprocessAddress);
+         anv_address_from_u64(cmd_buffer->device->info,
+                              pGeneratedCommandsInfo->preprocessAddress);
       anv_batch_emit(&cmd_buffer->batch, GENX(MI_BATCH_BUFFER_START), bbs) {
          bbs.AddressSpaceIndicator   = ASI_PPGTT;
          bbs.SecondLevelBatchBuffer  = Firstlevelbatch;
@@ -1297,10 +1329,10 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
        */
       struct anv_address return_addr = anv_batch_current_address(&cmd_buffer->batch);
       if (params) {
-         params->return_addr = anv_address_physical(return_addr);
+         params->return_addr = anv_address_physical(cmd_buffer->device->info, return_addr);
       } else {
          assert(return_addr_loc);
-         *return_addr_loc = anv_address_physical(return_addr);
+         *return_addr_loc = anv_address_physical(cmd_buffer->device->info, return_addr);
       }
 
       if (pGeneratedCommandsInfo->sequenceCountAddress != 0)

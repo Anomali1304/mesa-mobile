@@ -5,7 +5,6 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include "nir/nir_to_tgsi.h"
 #include "pipe/p_context.h"
 #include "util/u_memory.h"
 
@@ -105,8 +104,7 @@ svga_delete_tcs_state(struct pipe_context *pipe, void *shader)
          svga_destroy_shader_variant(svga, variant);
       }
 
-      FREE((void *)tcs->base.tokens);
-      FREE(tcs);
+      svga_destroy_shader(svga, &tcs->base);
       tcs = next_tcs;
    }
 }
@@ -189,8 +187,7 @@ svga_delete_tes_state(struct pipe_context *pipe, void *shader)
          svga_destroy_shader_variant(svga, variant);
       }
 
-      FREE((void *)tes->base.tokens);
-      FREE(tes);
+      svga_destroy_shader(svga, &tes->base);
       tes = next_tes;
    }
 }

@@ -480,21 +480,18 @@ CDX12EncHMFT::OnOutputTypeChanged()
    // Handle MF_MT_VIDEO_LEVEL (optional)
    CHECKHR_GOTO( CheckMediaTypeLevel( m_spOutputType.Get(), m_uiOutputWidth, m_uiOutputHeight, m_EncoderCapabilities, &m_uiLevel ),
                  done );
-   switch( m_Codec )
+#if MFT_CODEC_H264ENC
+   if( m_uiProfile == eAVEncH264VProfile_Base || m_uiProfile == eAVEncH264VProfile_ConstrainedBase )
    {
-      case D3D12_VIDEO_ENCODER_CODEC_H264:
-         if( m_uiProfile == eAVEncH264VProfile_Base || m_uiProfile == eAVEncH264VProfile_ConstrainedBase )
-         {
-            m_uiBFrameCount = 0;
-            m_bCabacEnable = false;
-         }
-         else if( m_uiProfile == eAVEncH264VProfile_ConstrainedHigh )
-         {
-            m_uiBFrameCount = 0;
-            m_bCabacEnable = true;
-         }
-         break;
+      m_uiBFrameCount = 0;
+      m_bCabacEnable = false;
    }
+   else if( m_uiProfile == eAVEncH264VProfile_ConstrainedHigh )
+   {
+      m_uiBFrameCount = 0;
+      m_bCabacEnable = true;
+   }
+#endif
 
    if( bResolutionChange )
    {
@@ -811,7 +808,7 @@ CDX12EncHMFT::InitializeEncoder( pipe_video_profile videoProfile, UINT32 Width, 
    CHECKNULL_GOTO( m_spDeviceManager, MF_E_DXGI_DEVICE_NOT_INITIALIZED, done );
    if( !m_pPipeVideoCodec )
    {
-      pipe_video_codec encoderSettings = { 0 };
+      pipe_video_codec encoderSettings = {};
 
       CHECKNULL_GOTO( ( m_hThread = CreateThread( NULL,
                                                   0,
@@ -1527,8 +1524,6 @@ CDX12EncHMFT::ProcessDX12EncodeContext( CDX12EncHMFT *pThis,
             ComPtr<IMFMediaBuffer> pendingBuffer;
             std::vector<struct codec_unit_location_t> pendingMetadata;
             pendingMetadata.reserve( 16 );
-            uint32_t actual_slice_count = 0;
-
             for( uint32_t slice_idx = 0; slice_idx < num_slice_buffers; slice_idx++ )
             {
                // Wait for the current slice fence to complete, using pLastSliceFence as a short-circuit.
@@ -1583,7 +1578,6 @@ CDX12EncHMFT::ProcessDX12EncodeContext( CDX12EncHMFT *pThis,
                      break;
                   }
 
-                  actual_slice_count++;
                }
                else if( firstCompletedFenceIdx == 1 /* last slice fence signaled */ )
                {
@@ -1808,12 +1802,10 @@ CDX12EncHMFT::xThreadProc( void *pCtx )
          pipe_enc_feedback_metadata metadata = {};
          unsigned int encoded_bitstream_bytes = 0u;
          uint64_t ResolveStatsCompletionFenceValue = 0;
-         HANDLE fence_handle = (HANDLE) pThis->m_pPipeContext->screen->fence_get_win32_handle( pThis->m_pPipeContext->screen,
-                                                                                               pDX12EncodeContext->pAsyncFence,
-                                                                                               &ResolveStatsCompletionFenceValue );
-         if( !fence_handle || FAILED( pThis->m_spDevice->OpenSharedHandle(
-                                 fence_handle,
-                                 IID_PPV_ARGS( pDX12EncodeContext->spAsyncFence.ReleaseAndGetAddressOf() ) ) ) )
+         pThis->m_ScreenInteropInfo.fence_get_win32_object( pDX12EncodeContext->pAsyncFence,
+                                                           pDX12EncodeContext->spAsyncFence.ReleaseAndGetAddressOf(),
+                                                           &ResolveStatsCompletionFenceValue );
+         if( !pDX12EncodeContext->spAsyncFence )
          {
             debug_printf( "[dx12 hmft 0x%p] Failed to open frame pAsyncFence\n", pThis );
             MFE_ERROR( "[dx12 hmft 0x%p] Failed to open frame pAsyncFence", pThis );
@@ -1823,8 +1815,6 @@ CDX12EncHMFT::xThreadProc( void *pCtx )
             delete pDX12EncodeContext;
             break;
          }
-
-         CloseHandle( fence_handle );
 
          {
             bool bFlushing = pThis->m_bFlushing;
@@ -2463,6 +2453,8 @@ CDX12EncHMFT::ProcessMessage( MFT_MESSAGE_TYPE eMessage, ULONG_PTR ulParam )
          }
          break;
       }
+      default:
+         break;
    }
 done:
    MFE_INFO( "[dx12 hmft 0x%p] ProcessMessage - type=%s, param=0x%p, hr=0x%x",
@@ -2665,10 +2657,7 @@ CDX12EncHMFT::ProcessInput( DWORD dwInputStreamIndex, IMFSample *pSample, DWORD 
 
          if( fence_to_wait )
          {
-            HANDLE fence_handle =
-               (HANDLE) m_pPipeContext->screen->fence_get_win32_handle( m_pPipeContext->screen, fence_to_wait, &fence_value );
-            if( fence_handle )
-               CloseHandle( fence_handle );
+            m_ScreenInteropInfo.fence_get_win32_object( fence_to_wait, nullptr, &fence_value );
          }
 
          assert( m_pPipeVideoBlitter );
@@ -2697,19 +2686,12 @@ CDX12EncHMFT::ProcessInput( DWORD dwInputStreamIndex, IMFSample *pSample, DWORD 
          m_pPipeVideoBlitter->end_frame( m_pPipeVideoBlitter, dst_buffer, &vpblit_params.base );
          m_pPipeVideoBlitter->flush( m_pPipeVideoBlitter );
 
-         // Get D3D12 fence handle for synchronization
-         HANDLE fence_handle = (HANDLE) m_pPipeContext->screen->fence_get_win32_handle(
-            m_pPipeContext->screen,
+         // Get D3D12 fence object for synchronization
+         m_ScreenInteropInfo.fence_get_win32_object(
             pDX12EncodeContext->pPipeFenceReconstructedPictureCompletionFence,
+            pDX12EncodeContext->spReconstructedPictureCompletionFence.ReleaseAndGetAddressOf(),
             &pDX12EncodeContext->ReconstructedPictureCompletionFenceValue );
-         if( fence_handle )
-         {
-            CHECKHR_GOTO( m_spDevice->OpenSharedHandle(
-                             fence_handle,
-                             IID_PPV_ARGS( pDX12EncodeContext->spReconstructedPictureCompletionFence.ReleaseAndGetAddressOf() ) ),
-                          done );
-            CloseHandle( fence_handle );
-         }
+         CHECKNULL_GOTO( pDX12EncodeContext->spReconstructedPictureCompletionFence, E_FAIL, done );
       }
 
       HMFT_ETW_EVENT_STOP( "ReconstructedPictureSubmit", this );

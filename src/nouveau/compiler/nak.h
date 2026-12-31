@@ -7,6 +7,7 @@
 #define NAK_H
 
 #include "compiler/shader_enums.h"
+#include "util/shader_stats.h"
 #include "nir_defines.h"
 
 #include <assert.h>
@@ -49,6 +50,7 @@ struct nak_sample_mask {
 static_assert(sizeof(struct nak_sample_mask) == 2,
               "This struct has no holes");
 
+/* Fragment shader compilation key */
 PRAGMA_DIAGNOSTIC_PUSH
 PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
 struct nak_fs_key {
@@ -64,6 +66,15 @@ struct nak_fs_key {
 };
 PRAGMA_DIAGNOSTIC_POP
 static_assert(sizeof(struct nak_fs_key) == 4, "This struct has no holes");
+
+/* Mesh shader compilation key */
+PRAGMA_DIAGNOSTIC_PUSH
+PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
+struct nak_mesh_key {
+   bool has_task_shader;
+};
+PRAGMA_DIAGNOSTIC_POP
+static_assert(sizeof(struct nak_mesh_key) == 1, "This struct has no holes");
 
 struct nak_constant_offset_info {
    /**
@@ -113,7 +124,7 @@ void nak_lower_nir_before_linking(nir_shader *nir, const struct nak_compiler *na
 void nak_postprocess_nir(nir_shader *nir, const struct nak_compiler *nak,
                          nir_variable_mode robust2_modes,
                          const struct nak_fs_key *fs_key,
-                         bool has_task_shader);
+                         const struct nak_mesh_key *mesh_key);
 
 enum ENUM_PACKED nak_ts_domain {
    NAK_TS_DOMAIN_ISOLINE = 0,
@@ -148,6 +159,9 @@ struct nak_xfb_info {
 struct nak_shader_info {
    mesa_shader_stage stage;
 
+   /** True if this is an internal (meta) shader */
+   bool internal;
+
    /** Shader model */
    uint8_t sm;
 
@@ -163,34 +177,19 @@ struct nak_shader_info {
     */
    uint8_t num_control_barriers;
 
-   uint8_t _pad0;
-
    /** Maximum number of warps per SM based on static information */
    uint32_t max_warps_per_sm;
-
-   /** Number of instructions used */
-   uint32_t num_instrs;
-
-   /** Number of cycles used by fixed-latency instructions */
-   uint64_t num_static_cycles;
-
-   /** Number of spills from GPRs to Memory */
-   uint32_t num_spills_to_mem;
-
-   /** Number of fills from Memory to GPRs */
-   uint32_t num_fills_from_mem;
-
-   /** Number of spills between register files */
-   uint32_t num_spills_to_reg;
-
-   /** Number of fills between register files */
-   uint32_t num_fills_from_reg;
 
    /** Size of shader local (scratch) memory */
    uint32_t slm_size;
 
    /** Size of call/return stack in bytes/warp */
    uint32_t crs_size;
+
+   uint8_t _pad0[4];
+
+   /** Additional shader stats (some of these are duplicates) */
+   struct nak_stats stats;
 
    union {
       struct {
@@ -269,6 +268,15 @@ struct nak_shader_info {
 };
 #pragma GCC diagnostic pop
 
+/* Combined slm and crs size per warp */
+static inline uint32_t
+nak_shader_info_slm_bytes_per_warp(const struct nak_shader_info* info)
+{
+   assert(info->slm_size < (1 << 24));
+   assert(info->crs_size <= (1 << 20));
+   return info->slm_size * 32 + info->crs_size;
+}
+
 struct nak_shader_bin {
    struct nak_shader_info info;
 
@@ -285,7 +293,7 @@ nak_compile_shader(nir_shader *nir, bool dump_asm,
                    const struct nak_compiler *nak,
                    nir_variable_mode robust2_modes,
                    const struct nak_fs_key *fs_key,
-                   bool has_task_shader);
+                   const struct nak_mesh_key *mesh_key);
 
 struct nak_qmd_cbuf {
    uint32_t index;

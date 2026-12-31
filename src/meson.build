@@ -110,14 +110,6 @@ endif
 if with_any_nouveau
   subdir('nouveau')
 endif
-if with_gfxstream_vk
-  dep_virtgpu_kumquat_ffi = null_dep
-  if with_virtgpu_kumquat
-    subdir('virtio/magma-gpu-rs/lib')
-    subdir('virtio/magma-gpu-rs/ffi/virtgpu_kumquat_ffi')
-  endif
-  subdir('gfxstream')
-endif
 if with_gallium_asahi or with_asahi_vk or with_tools.contains('asahi')
   subdir('asahi')
 endif
@@ -143,6 +135,10 @@ if with_gallium and (with_glx != 'disabled' or with_egl)
     subdir('mesa/state_tracker/tests')
   endif
 endif
+if with_dri_platform == 'apple'
+  subdir('apple')
+endif
+
 if with_glx == 'dri'
   subdir('glx')
 endif

@@ -26,7 +26,7 @@
 
 #include "etnaviv_texture_state.h"
 
-#include "layout/eil_format.h"
+#include "layout/eil.h"
 #include "hw/common.xml.h"
 
 #include "etnaviv_clear_blit.h"
@@ -340,7 +340,7 @@ etna_emit_ts_state(struct etna_context *ctx)
    struct etna_cmd_stream *stream = ctx->stream;
    uint32_t active_samplers = active_samplers_bits(ctx);
    uint32_t dirty = ctx->dirty;
-   struct etna_coalesce coalesce;
+   struct etna_cs_coalesce coalesce;
 
    etna_coalesce_start(stream, &coalesce);
 
@@ -393,7 +393,7 @@ etna_emit_new_texture_state(struct etna_context *ctx)
    struct etna_screen *screen = ctx->screen;
    uint32_t active_samplers = active_samplers_bits(ctx);
    uint32_t dirty = ctx->dirty;
-   struct etna_coalesce coalesce;
+   struct etna_cs_coalesce coalesce;
 
    etna_emit_ts_state(ctx);
 
@@ -584,7 +584,7 @@ etna_emit_texture_state(struct etna_context *ctx)
    struct etna_cmd_stream *stream = ctx->stream;
    uint32_t active_samplers = active_samplers_bits(ctx);
    uint32_t dirty = ctx->dirty;
-   struct etna_coalesce coalesce;
+   struct etna_cs_coalesce coalesce;
 
    etna_emit_ts_state(ctx);
 

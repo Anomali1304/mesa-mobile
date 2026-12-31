@@ -31,10 +31,13 @@
 
 #include "main/readpix.h"
 #include "main/enums.h"
+#include "main/format_utils.h"
 #include "main/framebuffer.h"
+#include "main/glformats.h"
 #include "main/renderbuffer.h"
 #include "util/u_inlines.h"
 #include "util/format/u_format.h"
+#include "util/u_ycbcr.h"
 #include "cso_cache/cso_context.h"
 
 #include "st_atom.h"
@@ -421,6 +424,108 @@ try_cached_readpixels(struct st_context *st, struct gl_renderbuffer *rb,
  *       texture layouts during texture uploads/downloads, so the blit
  *       we do here should be free in such cases.
  */
+/**
+ * glReadPixels from a YUV framebuffer (GL_EXT_YUV_target).
+ *
+ * Issue 16 of the extension: "ReadPixels will convert YUV to RGBA [...]
+ * depending upon format and color space standard of currently bound rendering
+ * surface". Read (Y, U, V) and convert it like nir_lower_tex does for a
+ * samplerExternalOES, so that reading and sampling an image agree.
+ */
+static bool
+st_readpixels_yuv(struct st_context *st, struct gl_renderbuffer *rb,
+                  GLint x, GLint y, GLsizei width, GLsizei height,
+                  GLenum format, GLenum type,
+                  const struct gl_pixelstore_attrib *pack, void *pixels)
+{
+   struct gl_context *ctx = st->ctx;
+   struct pipe_context *pipe = st->pipe;
+   const struct gl_texture_object *texObj = rb->TexImage->TexObject;
+   /* The format of the storage, e.g. R8_G8B8_420 where the surface has NV12:
+    * sampling it gives (Y, U, V). */
+   const enum pipe_format yuv_format = rb->texture->format;
+   const enum pipe_format rgba_format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   struct pipe_transfer *xfer;
+
+   if (!st->screen->is_format_supported(st->screen, yuv_format,
+                                        rb->texture->target, 0, 0,
+                                        PIPE_BIND_SAMPLER_VIEW))
+      return false;
+
+   struct pipe_resource *staging =
+      blit_to_staging(st, rb, _mesa_fb_orientation(ctx->ReadBuffer) == Y_0_TOP,
+                      x, y, width, height, GL_RGBA, yuv_format, rgba_format);
+   if (!staging)
+      return false;
+
+   uint8_t *map = pipe_texture_map_3d(pipe, staging, 0, PIPE_MAP_READ, 0, 0, 0,
+                                      width, height, 1, &xfer);
+   float (*rgba)[4] = map ? malloc(sizeof(*rgba) * width * height) : NULL;
+   if (!rgba) {
+      if (map)
+         pipe_texture_unmap(pipe, xfer);
+      pipe_resource_reference(&staging, NULL);
+      return false;
+   }
+
+   const unsigned bpc[3] = {8, 8, 8};
+   float range[3][2], mat[3][4];
+
+   if (texObj->yuv_full_range)
+      util_get_full_range_coeffs(range, bpc);
+   else
+      util_get_narrow_range_coeffs(range, bpc);
+
+   switch (texObj->yuv_color_space) {
+   case GL_TEXTURE_YUV_COLOR_SPACE_REC709:
+      util_get_ycbcr_to_rgb_matrix(mat, util_ycbcr_bt709_coeffs);
+      break;
+   case GL_TEXTURE_YUV_COLOR_SPACE_REC2020:
+      util_get_ycbcr_to_rgb_matrix(mat, util_ycbcr_bt2020_coeffs);
+      break;
+   default:
+      util_get_ycbcr_to_rgb_matrix(mat, util_ycbcr_bt601_coeffs);
+      break;
+   }
+   util_ycbcr_adjust_from_range(mat, range);
+
+   for (GLsizei row = 0; row < height; row++) {
+      const uint8_t *src = map + (size_t)row * xfer->stride;
+      float (*dst)[4] = rgba + (size_t)row * width;
+
+      for (GLsizei col = 0; col < width; col++, src += 4) {
+         const float yuv[3] = {
+            src[0] / 255.0f, src[1] / 255.0f, src[2] / 255.0f,
+         };
+
+         for (unsigned c = 0; c < 3; c++) {
+            dst[col][c] = SATURATE(mat[c][0] * yuv[0] + mat[c][1] * yuv[1] +
+                                   mat[c][2] * yuv[2] + mat[c][3]);
+         }
+         dst[col][3] = 1.0f;
+      }
+   }
+
+   pipe_texture_unmap(pipe, xfer);
+   pipe_resource_reference(&staging, NULL);
+
+   pixels = _mesa_map_pbo_dest(ctx, pack, pixels);
+   if (pixels) {
+      uint32_t dst_format = _mesa_format_from_format_and_type(format, type);
+      const int dst_stride = _mesa_image_row_stride(pack, width, format, type);
+      void *dst = _mesa_image_address2d(pack, pixels, width, height, format,
+                                        type, 0, 0);
+
+      _mesa_format_convert(dst, dst_format, dst_stride,
+                           rgba, RGBA32_FLOAT, sizeof(*rgba) * width,
+                           width, height, NULL);
+      _mesa_unmap_pbo_dest(ctx, pack);
+   }
+
+   free(rgba);
+   return true;
+}
+
 void
 st_ReadPixels(struct gl_context *ctx, GLint x, GLint y,
               GLsizei width, GLsizei height,
@@ -449,6 +554,12 @@ st_ReadPixels(struct gl_context *ctx, GLint x, GLint y,
    ST_PIPELINE_UPDATE_FB_STATE_MASK(mask);
    st_validate_state(st, mask);
    st_flush_bitmap_cache(st);
+
+   if (rb->TexImage && rb->texture && _mesa_is_color_format(format) &&
+       util_format_is_yuv(rb->surface.format) &&
+       st_readpixels_yuv(st, rb, x, y, width, height, format, type, pack,
+                         pixels))
+      return;
 
    if (rb->TexImage && st->force_compute_based_texture_transfer)
       goto fallback;

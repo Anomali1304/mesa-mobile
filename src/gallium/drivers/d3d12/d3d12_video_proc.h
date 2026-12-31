@@ -83,7 +83,7 @@ d3d12_video_processor_flush(struct pipe_video_codec *codec);
 struct d3d12_video_processor_output_context
 {
    struct D3D12_VIDEO_PROCESS_OUTPUT_STREAM_ARGUMENTS args;
-   struct d3d12_video_buffer* buffer;
+   struct d3d12_resource *buffer;
 };
 
 struct d3d12_video_processor
@@ -114,11 +114,12 @@ struct d3d12_video_processor
    std::vector<ComPtr<ID3D12CommandAllocator>>        m_spCommandAllocators;
    std::vector<d3d12_unique_fence>                    m_PendingFences;
    ComPtr<ID3D12VideoProcessCommandList1>             m_spCommandList;
+   ComPtr<ID3D12VideoProcessCommandList4>             m_spCommandList4;
 
    // Current state between begin and end frame
    d3d12_video_processor_output_context m_OutputArguments;
    std::vector<D3D12_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS1> m_ProcessInputs;
-   std::vector<struct d3d12_video_buffer*> m_InputBuffers;
+   std::vector<struct d3d12_resource *> m_InputBuffers;
 
    // Indicates if GPU commands have not been flushed and are pending.
    bool m_needsGPUFlush = false;

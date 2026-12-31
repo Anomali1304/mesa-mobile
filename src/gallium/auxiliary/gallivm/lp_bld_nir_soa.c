@@ -448,8 +448,15 @@ static LLVMValueRef first_active_invocation(struct lp_build_nir_soa_context *bld
 
    LLVMValueRef any_active = LLVMBuildICmp(builder, LLVMIntNE, bitmask, lp_build_const_int32(gallivm, 0), "any_active");
 
+#if UTIL_ARCH_LITTLE_ENDIAN
    LLVMValueRef first_active = lp_build_intrinsic_binary(builder, "llvm.cttz.i32", bld->int_bld.elem_type, bitmask,
                                                          LLVMConstInt(LLVMInt1TypeInContext(gallivm->context), false, false));
+#else
+   LLVMValueRef first_active = lp_build_intrinsic_binary(builder, "llvm.ctlz.i32", bld->int_bld.elem_type, bitmask,
+                                                         LLVMConstInt(LLVMInt1TypeInContext(gallivm->context), false, false));
+   first_active = LLVMBuildSub(builder, first_active,
+                               lp_build_const_int32(gallivm, 32 - uint_bld->type.length), "");
+#endif
 
    return LLVMBuildSelect(builder, any_active, first_active, lp_build_const_int32(gallivm, 0), "first_active_or_0");
 }
@@ -880,9 +887,13 @@ static void emit_load_var(struct lp_build_nir_soa_context *bld,
             LLVMValueRef attrib_index_val;
             LLVMValueRef swizzle_index_val = lp_build_const_int32(gallivm, idx);
 
-            if (indir_index)
-               attrib_index_val = lp_build_add(&bld->uint_bld, indir_index, lp_build_const_int_vec(gallivm, bld->uint_bld.type, var->data.driver_location));
-            else
+            if (indir_index) {
+               if (var->data.compact) {
+                  swizzle_index_val = lp_build_add(&bld->uint_bld, indir_index, lp_build_const_int_vec(gallivm, bld->uint_bld.type, idx));
+                  attrib_index_val = lp_build_const_int32(gallivm, comp_loc);
+               } else
+                  attrib_index_val = lp_build_add(&bld->uint_bld, indir_index, lp_build_const_int_vec(gallivm, bld->uint_bld.type, var->data.driver_location));
+            } else
                attrib_index_val = lp_build_const_int32(gallivm, comp_loc);
 
             result[i] = bld->tcs_iface->emit_fetch_output(bld->tcs_iface, &bld->base,
@@ -1091,6 +1102,8 @@ static void emit_store_mesh_chan(struct lp_build_nir_soa_context *bld,
                                          false, swizzle_index_val2,
                                          split_vals[1], exec_mask);
    } else {
+      if (bit_size == 1)
+         chan_val = LLVMBuildSExt(builder, chan_val, bld->int_bld.vec_type, "");
       chan_val = LLVMBuildBitCast(builder, chan_val, bld->base.vec_type, "");
       bld->mesh_iface->emit_store_output(bld->mesh_iface, &bld->base, 0,
                                          indir_vertex_index ? true : false,
@@ -3394,7 +3407,7 @@ do_alu_action(struct lp_build_nir_soa_context *bld,
    case nir_op_find_lsb: {
       result = lp_build_cttz(int_bld, src[0]);
       if (src_bit_size[0] < 32)
-         result = LLVMBuildZExt(builder, result, dst_uint_bld->vec_type, "");
+         result = LLVMBuildSExt(builder, result, dst_uint_bld->vec_type, "");
       else if (src_bit_size[0] > 32)
          result = LLVMBuildTrunc(builder, result, dst_uint_bld->vec_type, "");
       break;

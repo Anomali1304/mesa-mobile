@@ -145,6 +145,7 @@ nir_deref_instr_is_known_out_of_bounds(nir_deref_instr *instr)
    for (; instr; instr = nir_deref_instr_parent(instr)) {
       if (instr->deref_type == nir_deref_type_array &&
           nir_src_is_const(instr->arr.index) &&
+          !glsl_type_is_unsized_array(nir_deref_instr_parent(instr)->type) &&
           nir_src_as_uint(instr->arr.index) >=
              glsl_get_length(nir_deref_instr_parent(instr)->type))
          return true;
@@ -497,8 +498,8 @@ nir_fixup_deref_types(nir_shader *shader)
                                        NULL);
 }
 
-static bool
-modes_may_alias(nir_variable_mode a, nir_variable_mode b)
+bool
+nir_modes_may_alias(nir_variable_mode a, nir_variable_mode b)
 {
    /* Generic pointers can alias with SSBOs */
    if ((a & (nir_var_mem_ssbo | nir_var_mem_global)) &&
@@ -643,7 +644,7 @@ nir_deref_compare_result
 nir_compare_deref_paths(nir_deref_path *a_path,
                         nir_deref_path *b_path)
 {
-   if (!modes_may_alias(b_path->path[0]->modes, a_path->path[0]->modes))
+   if (!nir_modes_may_alias(b_path->path[0]->modes, a_path->path[0]->modes))
       return nir_derefs_do_not_alias;
 
    if (a_path->path[0]->deref_type != b_path->path[0]->deref_type)
@@ -655,7 +656,7 @@ nir_compare_deref_paths(nir_deref_path *a_path,
       const nir_variable *b_var = b_path->path[0]->var;
 
       /* If we got here, the two variables must have the same mode.  The
-       * only way modes_may_alias() can return true for two different modes
+       * only way nir_modes_may_alias() can return true for two different modes
        * is if one is global and the other ssbo.  However, Global variables
        * only exist in OpenCL and SSBOs don't exist there.  No API allows
        * both for variables.

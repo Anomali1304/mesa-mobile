@@ -48,6 +48,9 @@ endif
 if with_gallium_zink
   renderonly_drivers_c_args += '-DGALLIUM_ZINK'
 endif
+if with_gallium_earthqaic
+  renderonly_drivers_c_args += '-DGALLIUM_EARTHQAIC'
+endif
 
 pipe_loader_inc_dirs = [
   inc_util, inc_loader, inc_gallium, inc_include, inc_src, inc_gallium_aux,

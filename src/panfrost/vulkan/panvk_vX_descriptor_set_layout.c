@@ -141,6 +141,10 @@ panvk_per_arch(CreateDescriptorSetLayout)(
    layout->bindings = binding_layouts;
    layout->binding_count = num_bindings;
 
+   const bool for_descriptor_buffers =
+      pCreateInfo->flags &
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+
    unsigned desc_idx = 0;
    unsigned dyn_buf_idx = 0;
    uint32_t dyn_ssbos = 0;
@@ -155,12 +159,7 @@ panvk_per_arch(CreateDescriptorSetLayout)(
       binding_layout->type = binding->descriptorType;
       binding_layout->flags = sorted->flags[i];
 
-      if (binding_layout->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
-         binding_layout->desc_count =
-            panvk_get_iub_desc_count(binding->descriptorCount);
-      } else {
-         binding_layout->desc_count = binding->descriptorCount;
-      }
+      binding_layout->desc_count = binding->descriptorCount;
 
       if (is_texture(binding_layout->type))
          binding_layout->textures_per_desc = 1;
@@ -176,6 +175,14 @@ panvk_per_arch(CreateDescriptorSetLayout)(
                            binding->pImmutableSamplers[j]);
             set_immutable_sampler(binding_layout, j, sampler);
          }
+         /* with descriptor buffers, samplers_per_desc == textures_per_desc
+          * because of striding rules for combined image samplers. */
+         if (for_descriptor_buffers &&
+             binding_layout->type ==
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+            binding_layout->samplers_per_desc =
+               binding_layout->textures_per_desc;
+         }
       }
 
       if (vk_descriptor_type_is_dynamic(binding_layout->type)) {
@@ -185,8 +192,11 @@ panvk_per_arch(CreateDescriptorSetLayout)(
          dyn_buf_idx += binding_layout->desc_count;
       } else {
          binding_layout->desc_idx = desc_idx;
-         desc_idx += panvk_get_desc_stride(binding_layout) *
-                     binding_layout->desc_count;
+         if (binding_layout->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+            desc_idx += panvk_get_iub_desc_count(binding_layout->desc_count);
+         else
+            desc_idx += panvk_get_desc_stride(binding_layout) *
+                        binding_layout->desc_count;
       }
    }
 
@@ -222,10 +232,13 @@ panvk_per_arch(CreateDescriptorSetLayout)(
                layout->bindings[b].immutable_samplers[i];
 
             /* We zalloc the object, so it's safe to hash the whole thing */
-            if (sampler != NULL && sampler->vk.ycbcr_conversion != NULL)
+            if (sampler != NULL && sampler->vk.ycbcr_conversion != NULL) {
                _mesa_blake3_update(&hash_ctx,
                                    &sampler->vk.ycbcr_conversion->state,
                                    sizeof(sampler->vk.ycbcr_conversion->state));
+               _mesa_blake3_update(&hash_ctx, &sampler->desc_count,
+                                   sizeof(sampler->desc_count));
+            }
          }
       }
    }
@@ -279,6 +292,10 @@ panvk_per_arch(GetDescriptorSetLayoutSupport)(
    const VkMutableDescriptorTypeCreateInfoEXT *mut_info = vk_find_struct_const(
       pCreateInfo->pNext, MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT);
 
+   const bool for_descriptor_buffers =
+      pCreateInfo->flags &
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+
    pSupport->supported = false;
 
    unsigned desc_count = 0, dyn_buf_count = 0, non_variable_count = 0,
@@ -318,8 +335,12 @@ panvk_per_arch(GetDescriptorSetLayoutSupport)(
             const unsigned yuv_tex_count = panvk_image_get_tex_count(
                PAN_ARCH, sampler->vk.ycbcr_conversion->state.format);
             textures_per_desc = MAX2(yuv_tex_count, textures_per_desc);
+            /* with descriptor buffers, samplers_per_desc == textures_per_desc
+             * because of striding rules. */
             samplers_per_desc =
-               MAX2(sampler->desc_count, samplers_per_desc);
+               for_descriptor_buffers
+                  ? textures_per_desc
+                  : MAX2(sampler->desc_count, samplers_per_desc);
          }
       }
 

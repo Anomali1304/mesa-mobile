@@ -623,6 +623,8 @@ st_translate_vertex_program(struct st_context *st,
       prog->serialized_nir = NULL;
    }
    free(prog->base_serialized_nir);
+   prog->base_serialized_nir = NULL;
+   prog->base_serialized_nir_size = 0;
 
    prog->state.type = PIPE_SHADER_IR_NIR;
    if (prog->arb.Instructions)
@@ -641,7 +643,6 @@ static const struct nir_shader_compiler_options draw_nir_options = {
    .lower_fsat = true,
    .lower_bitfield_insert = true,
    .lower_bitfield_extract = true,
-   .lower_fdph = true,
    .lower_flrp16 = true,
    .lower_fmod = true,
    .lower_hadd = true,
@@ -1140,6 +1141,7 @@ st_nir_lower_external_samplers(nir_shader *nir,
    options.lower_sx10_external = key->lower_sx10;
    options.lower_sx12_external = key->lower_sx12;
    options.yuv_msb_aligned_external = key->yuv_msb_aligned;
+   options.yuv_native_unorm_external = key->yuv_native_unorm;
    options.bt709_external = key->bt709;
    options.bt2020_external = key->bt2020;
    options.yuv_full_range_external = key->yuv_full_range;

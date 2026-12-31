@@ -633,11 +633,11 @@ anv_shader_set_relocs(struct anv_device *device,
    };
    reloc_values[rv_count++] = (struct intel_shader_reloc_value) {
       .id = BRW_SHADER_RELOC_NULL_CACHELINE_ADDR_HIGH,
-      .value = anv_address_physical(device->null_cacheline_addr) >> 32,
+      .value = anv_address_physical(device->info, device->null_cacheline_addr) >> 32,
    };
    reloc_values[rv_count++] = (struct intel_shader_reloc_value) {
       .id = BRW_SHADER_RELOC_NULL_CACHELINE_ADDR_LOW,
-      .value = anv_address_physical(device->null_cacheline_addr) & 0xffffffff,
+      .value = anv_address_physical(device->info, device->null_cacheline_addr) & 0xffffffff,
    };
    if (brw_shader_stage_is_bindless(shader->vk.stage)) {
       uint64_t resume_sbt_addr =
@@ -800,7 +800,7 @@ anv_shader_create(struct anv_device *device,
                   struct vk_shader **shader_out)
 {
    const bool save_internal_representations = shader_data->info &&
-      (shader_data->info->flags & VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA);
+      (shader_data->info->internal_flags & VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA);
 
    struct internal_representation internal_representations = {0};
    if (save_internal_representations) {
@@ -942,6 +942,20 @@ anv_shader_create(struct anv_device *device,
          shader->workaround = *workaround;
    }
 
+   /* The disk cache key doesn't depend on INTEL_SIMD_DEBUG_SRCHASH, so
+    * recompile shaders built with a different per-shader SIMD override.
+    */
+   if (shader->bin->info.simd_override !=
+       intel_simd_override_for_shader(shader->vk.stage,
+                                      shader->bin->info.source_hash)) {
+      anv_perf_warn(VK_LOG_OBJS(&device->vk.base),
+                    "Shader 0x%016"PRIx64" for disk cache not matching SIMD "
+                    "override, recompile needed",
+                    shader->bin->info.source_hash);
+      result = VK_ERROR_UNKNOWN;
+      goto error_state;
+   }
+
    switch (shader->vk.stage) {
    case MESA_SHADER_FRAGMENT:
       if (shader->bin->info.fs.prefer_simd32 !=
@@ -972,7 +986,9 @@ anv_shader_create(struct anv_device *device,
       break;
    }
 
-   struct anv_batch batch = {};
+   struct anv_batch batch = {
+      .devinfo = device->info,
+   };
    anv_batch_set_storage(&batch, ANV_NULL_ADDRESS,
                          cmd_data, 4 * cmd_data_dwords);
    batch.relocs = &shader->relocs;

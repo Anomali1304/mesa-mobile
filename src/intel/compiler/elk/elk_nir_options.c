@@ -11,6 +11,8 @@
    .has_f2i_sat = true,                                                       \
    .has_f2u_sat = true,                                                       \
    .has_uclz = true,                                                          \
+   .has_imul_32x16 = true,                                                    \
+   .has_umul_32x16 = true,                                                    \
    .lower_fdiv = true,                                                        \
    .lower_scmp = true,                                                        \
    .lower_flrp16 = true,                                                      \
@@ -72,6 +74,7 @@ const struct nir_shader_compiler_options elk_vector_nir_options = {
     * instructions because it can optimize better for us.
     */
    .fdot_replicates = true,
+   .has_fdph = true,
 
    .lower_usub_sat = true,
    .lower_pack_snorm_2x16 = true,

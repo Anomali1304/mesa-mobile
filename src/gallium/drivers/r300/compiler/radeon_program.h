@@ -85,9 +85,6 @@ struct rc_sub_instruction {
    /** Source texture target, one of the \ref rc_texture_target enums */
    unsigned int TexSrcTarget : 3;
 
-   /** True if tex instruction should do shadow comparison */
-   unsigned int TexShadow : 1;
-
    /**/
    unsigned int TexSemWait : 1;
    unsigned int TexSemAcquire : 1;
@@ -140,22 +137,11 @@ struct rc_program {
    struct rc_constant_list Constants;
 };
 
-/**
- * A transformation that can be passed to \ref rc_local_transform.
- *
- * The function will be called once for each instruction.
- * It has to either emit the appropriate transformed code for the instruction
- * and return true, or return false if it doesn't understand the
- * instruction.
- *
- * The function gets passed the userData as last parameter.
- */
-struct radeon_program_transformation {
-   int (*function)(struct radeon_compiler *, struct rc_instruction *, void *);
-   void *userData;
-};
-
-void rc_local_transform(struct radeon_compiler *c, void *user);
+#define rc_foreach_inst_safe(inst, program)                           \
+   for (struct rc_instruction *inst##_end = &(program)->Instructions, \
+                              *inst = inst##_end->Next,               \
+                              *inst##_next = inst->Next;              \
+        inst != inst##_end; inst = inst##_next, inst##_next = inst->Next)
 
 void rc_get_used_temporaries(struct radeon_compiler *c, unsigned char *used,
                              unsigned int used_length);

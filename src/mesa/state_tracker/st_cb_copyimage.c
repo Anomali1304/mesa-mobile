@@ -282,10 +282,7 @@ blit(struct pipe_context *pipe,
    blit.src.box = *src_box;
    u_box_3d(dstx, dsty, dstz, src_box->width, src_box->height,
             src_box->depth, &blit.dst.box);
-   if (util_format_is_depth_or_stencil(dst_format))
-      blit.mask = PIPE_MASK_ZS;
-   else
-      blit.mask = PIPE_MASK_RGBA;
+   blit.mask = util_format_get_mask(dst_format);
    blit.filter = PIPE_TEX_FILTER_NEAREST;
 
    pipe->blit(pipe, &blit);
@@ -690,12 +687,10 @@ st_CopyImageSubData(struct gl_context *ctx,
 
    if (src_image) {
       struct gl_texture_image *src = src_image;
-      struct gl_texture_object *stObj = src_image->TexObject;
       src_res = src->pt;
-      src_level = stObj->pt != src_res ? 0 : src_image->Level;
+      src_level = st_texture_image_resource_level(src_image);
       src_z += src_image->Face;
       if (src_image->TexObject->Immutable) {
-         src_level += src_image->TexObject->Attrib.MinLevel;
          src_z += src_image->TexObject->Attrib.MinLayer;
       }
    } else {
@@ -705,12 +700,10 @@ st_CopyImageSubData(struct gl_context *ctx,
 
    if (dst_image) {
       struct gl_texture_image *dst = dst_image;
-      struct gl_texture_object *stObj = dst_image->TexObject;
       dst_res = dst->pt;
-      dst_level = stObj->pt != dst_res ? 0 : dst_image->Level;
+      dst_level = st_texture_image_resource_level(dst_image);
       dst_z += dst_image->Face;
       if (dst_image->TexObject->Immutable) {
-         dst_level += dst_image->TexObject->Attrib.MinLevel;
          dst_z += dst_image->TexObject->Attrib.MinLayer;
       }
    } else {

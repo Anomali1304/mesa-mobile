@@ -65,7 +65,7 @@ nvk_get_vk_version(const struct nv_device_info *info)
    if (version_override)
       return version_override;
 
-#if defined(ANDROID_STRICT) && ANDROID_API_LEVEL <= 32
+#if defined(MESA_ANDROID_STRICT) && ANDROID_API_LEVEL <= 32
    return VK_MAKE_VERSION(1, 1, VK_HEADER_VERSION);
 #endif
 
@@ -229,6 +229,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
       .KHR_workgroup_memory_explicit_layout = true,
       .KHR_zero_initialize_workgroup_memory = true,
       .EXT_4444_formats = true,
+      .EXT_attachment_feedback_loop_dynamic_state = true,
       .EXT_attachment_feedback_loop_layout = true,
       .EXT_border_color_swizzle = true,
       .EXT_buffer_device_address = true,
@@ -257,6 +258,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
       .EXT_extended_dynamic_state2 = true,
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_dma_buf = true,
+      .EXT_external_semaphore_drm_syncobj = true,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_graphics_pipeline_library = true,
@@ -601,6 +603,9 @@ nvk_get_device_features(const struct nv_device_info *info,
       .formatA4R4G4B4 = true,
       .formatA4B4G4R4 = true,
 
+      /* VK_EXT_attachment_feedback_loop_dynamic_state */
+      .attachmentFeedbackLoopDynamicState = true,
+
       /* VK_EXT_attachment_feedback_loop_layout */
       .attachmentFeedbackLoopLayout = true,
 
@@ -777,12 +782,12 @@ nvk_get_device_features(const struct nv_device_info *info,
       /* VK_EXT_shader_atomic_float */
       .shaderBufferFloat32Atomics = true,
       .shaderBufferFloat32AtomicAdd = true,
-      .shaderBufferFloat64Atomics = true,
-      .shaderBufferFloat64AtomicAdd = true,
+      .shaderBufferFloat64Atomics = info->cls_eng3d >= TURING_A,
+      .shaderBufferFloat64AtomicAdd = info->cls_eng3d >= TURING_A,
       .shaderSharedFloat32Atomics = true,
       .shaderSharedFloat32AtomicAdd = true,
-      .shaderSharedFloat64Atomics = true,
-      .shaderSharedFloat64AtomicAdd = true,
+      .shaderSharedFloat64Atomics = info->cls_eng3d >= TURING_A,
+      .shaderSharedFloat64AtomicAdd = info->cls_eng3d >= TURING_A,
       .shaderImageFloat32Atomics = true,
       .shaderImageFloat32AtomicAdd = true,
       .sparseImageFloat32Atomics = true,
@@ -856,6 +861,9 @@ nvk_get_device_features(const struct nv_device_info *info,
 
       /* VK_VALVE_buffer_device_address_allocation_alignment */
       .bufferDeviceAddressAllocationAlignment = true,
+
+      /* VK_EXT_external_semaphore_drm_syncobj */
+      .externalSemaphoreDrmSyncobj = true,
    };
 }
 
@@ -1098,7 +1106,7 @@ nvk_get_device_properties(const struct nvk_instance *instance,
       .minSubgroupSize = 32,
       .maxSubgroupSize = 32,
       .maxComputeWorkgroupSubgroups = 1024 / 32,
-      .requiredSubgroupSizeStages = 0,
+      .requiredSubgroupSizeStages = supported_shader_stages,
       .maxInlineUniformBlockSize = NVK_MAX_INLINE_UNIFORM_BLOCK_SIZE,
       .maxPerStageDescriptorInlineUniformBlocks = 32,
       .maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 32,

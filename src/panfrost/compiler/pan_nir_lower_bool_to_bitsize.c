@@ -125,7 +125,8 @@ lower_alu_instr(nir_builder *b, nir_alu_instr *alu)
 
    case nir_op_b2b32:
       /* For up-converting booleans, sign-extend */
-      alu->op = nir_op_i2i32;
+      alu->op = nir_src_bit_size(alu->src[0].src) == 32 ? nir_op_mov
+                                                        : nir_op_i2i32;
       return true;
 
    case nir_op_bcsel:

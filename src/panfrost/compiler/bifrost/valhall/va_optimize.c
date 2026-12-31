@@ -4,7 +4,9 @@
  */
 
 #include "bi_builder.h"
+#include "valhall.h"
 #include "va_compiler.h"
+#include "panfrost/lib/pan_env.h"
 
 /* Valhall specific instruction selection optimizations */
 
@@ -458,25 +460,25 @@ va_optimize_forward(bi_context *ctx)
    } while (progress);
 }
 
-/* Are both halves of this comparison result the same? */
+/* Are both halves of this comparison result the same? Runs before
+ * va_lower_isel(), so these are the opcodes without the third source. */
 static bool
 va_is_replicated_cmp(const bi_instr *I)
 {
    switch (I->op) {
-   case BI_OPCODE_FCMP_OR_F32:
-   case BI_OPCODE_FCMP_AND_F32:
-   case BI_OPCODE_ICMP_OR_U32:
-   case BI_OPCODE_ICMP_OR_S32:
-   case BI_OPCODE_ICMP_AND_U32:
-   case BI_OPCODE_ICMP_AND_S32:
+   case BI_OPCODE_FCMP_F32:
+   case BI_OPCODE_ICMP_I32:
+   case BI_OPCODE_ICMP_U32:
+   case BI_OPCODE_ICMP_S32:
       return I->result_type == BI_RESULT_TYPE_M1 &&
              I->dest[0].swizzle == BI_SWIZZLE_H01;
-   case BI_OPCODE_FCMP_OR_V2F16:
-   case BI_OPCODE_FCMP_AND_V2F16:
-   case BI_OPCODE_ICMP_OR_V2U16:
-   case BI_OPCODE_ICMP_OR_V2S16:
-   case BI_OPCODE_ICMP_AND_V2U16:
-   case BI_OPCODE_ICMP_AND_V2S16:
+   case BI_OPCODE_FCMP_V2F16:
+   case BI_OPCODE_ICMP_V2I16:
+   case BI_OPCODE_ICMP_V2U16:
+   case BI_OPCODE_ICMP_V2S16:
+      if (I->result_type != BI_RESULT_TYPE_M1)
+         return false;
+
       bi_foreach_src(I, s) {
          if (I->src[s].swizzle != BI_SWIZZLE_H00 &&
              I->src[s].swizzle != BI_SWIZZLE_H11 &&
@@ -489,31 +491,194 @@ va_is_replicated_cmp(const bi_instr *I)
    }
 }
 
-/* MUX.v2i16 with a scalar condition reads one half of it twice. When both
- * halves are the same it needs no swizzle, and can become CSEL.v2u16. */
+/* The CSEL that compares and selects in one instruction. */
+static enum bi_opcode
+va_csel_for_cmp(enum bi_opcode cmp)
+{
+   switch (cmp) {
+   case BI_OPCODE_FCMP_F32:
+      return BI_OPCODE_CSEL_F32;
+   case BI_OPCODE_ICMP_I32:
+      return BI_OPCODE_CSEL_I32;
+   case BI_OPCODE_ICMP_U32:
+      return BI_OPCODE_CSEL_U32;
+   case BI_OPCODE_ICMP_S32:
+      return BI_OPCODE_CSEL_S32;
+   case BI_OPCODE_FCMP_V2F16:
+      return BI_OPCODE_CSEL_V2F16;
+   case BI_OPCODE_ICMP_V2I16:
+      return BI_OPCODE_CSEL_V2I16;
+   case BI_OPCODE_ICMP_V2U16:
+      return BI_OPCODE_CSEL_V2U16;
+   case BI_OPCODE_ICMP_V2S16:
+      return BI_OPCODE_CSEL_V2S16;
+   default:
+      return BI_NUM_OPCODES;
+   }
+}
+
+/* CSEL has no swizzles and no float modifiers. Bring a source into that form,
+ * if low is set only its lower half matters. */
+static bool
+va_plain_src(bi_index *src, bool low)
+{
+   if (src->type == BI_INDEX_CONSTANT) {
+      if (src->abs || src->neg)
+         return false;
+
+      *src = bi_imm_u32(bi_apply_swizzle(src->value, src->swizzle));
+      return true;
+   }
+
+   if (low && src->swizzle == BI_SWIZZLE_H00)
+      src->swizzle = BI_SWIZZLE_H01;
+
+   return !src->abs && !src->neg && src->swizzle == BI_SWIZZLE_H01;
+}
+
+/* Different values that have to come from the one uniform slot an instruction
+ * can read, or need a move. */
+static unsigned
+va_count_fau_values(const bi_index *srcs, unsigned count)
+{
+   unsigned n = 0;
+
+   for (unsigned i = 0; i < count; ++i) {
+      bool found = false;
+
+      if (srcs[i].type == BI_INDEX_CONSTANT) {
+         for (unsigned k = 0; k < ARRAY_SIZE(valhall_immediates); ++k)
+            found |= valhall_immediates[k] == srcs[i].value;
+      } else if (srcs[i].type != BI_INDEX_FAU) {
+         continue;
+      }
+
+      for (unsigned k = 0; k < i; ++k)
+         found |= bi_is_word_equiv(srcs[k], srcs[i]);
+
+      n += !found;
+   }
+
+   return n;
+}
+
+/* FCMP/ICMP + MUX -> CSEL. A 32-bit comparison can select a pair of halves. */
+static bool
+va_try_fuse_csel(const bi_instr *cmp, const bi_instr *mux, bool low,
+                 bi_index srcs[4])
+{
+   if (!cmp || va_csel_for_cmp(cmp->op) == BI_NUM_OPCODES ||
+       cmp->result_type != BI_RESULT_TYPE_M1 ||
+       cmp->dest[0].swizzle != BI_SWIZZLE_H01 ||
+       mux->mux != BI_MUX_INT_ZERO || mux->src[2].offset)
+      return false;
+
+   const bool cmp16 = bi_get_opcode_props(cmp)->size == BI_SIZE_16;
+   const enum bi_swizzle cond = mux->src[2].swizzle;
+
+   if (mux->op == BI_OPCODE_MUX_V2I16) {
+      if (cmp16 ? !(cond == BI_SWIZZLE_H01 || (low && cond == BI_SWIZZLE_H00))
+                : cond > BI_SWIZZLE_H11)
+         return false;
+   } else if (mux->op != BI_OPCODE_MUX_I32 || cmp16 ||
+              cond != BI_SWIZZLE_H01) {
+      return false;
+   }
+
+   low &= mux->op == BI_OPCODE_MUX_V2I16;
+   srcs[0] = cmp->src[0];
+   srcs[1] = cmp->src[1];
+   srcs[2] = mux->src[1];
+   srcs[3] = mux->src[0];
+
+   for (unsigned i = 0; i < 4; ++i) {
+      if (!va_plain_src(&srcs[i], low && (i >= 2 || cmp16)))
+         return false;
+   }
+
+   return va_count_fau_values(srcs, 4) <=
+          MAX3(1, va_count_fau_values(srcs, 2),
+               va_count_fau_values(srcs + 2, 2));
+}
+
+/* Selects with their comparison, on the way to va_lower_isel():
+ *
+ * - CSEL compares and selects at once. Only if that makes the comparison dead,
+ *   its sources live longer than its result did.
+ * - MUX.v2i16 with a scalar condition reads one half of it twice. When both
+ *   halves are the same it needs no swizzle, and can become CSEL.v2u16.
+ *
+ * PAN_NO_CSEL_FUSE=1 keeps the comparisons (control). */
 void
 va_opt_mux_condition(bi_context *ctx)
 {
+   const bool fuse = !pan_env_flag("PAN_NO_CSEL_FUSE");
    bi_instr **lut = rzalloc_array(ctx, bi_instr *, ctx->ssa_alloc);
+   uint8_t *high = rzalloc_array(ctx, uint8_t, ctx->ssa_alloc);
+   unsigned *uses = rzalloc_array(ctx, unsigned, ctx->ssa_alloc);
+   unsigned *fusable = rzalloc_array(ctx, unsigned, ctx->ssa_alloc);
+   bi_index srcs[4];
+   bool progress = false;
 
    bi_foreach_instr_global(ctx, I) {
       bi_foreach_dest(I, d)
          lut[I->dest[d].value] = I;
+
+      bi_foreach_ssa_src(I, s) {
+         uses[I->src[s].value]++;
+         high[I->src[s].value] |= I->src[s].swizzle != BI_SWIZZLE_H00;
+      }
    }
 
+#define COND(I) (bi_is_ssa((I)->src[2]) ? lut[(I)->src[2].value] : NULL)
+#define IS_MUX(I)                                                              \
+   ((I)->op == BI_OPCODE_MUX_I32 || (I)->op == BI_OPCODE_MUX_V2I16)
+
    bi_foreach_instr_global(ctx, I) {
-      if (I->op != BI_OPCODE_MUX_V2I16 || I->mux != BI_MUX_INT_ZERO ||
-          !bi_is_ssa(I->src[2]) || I->src[2].offset ||
-          (I->src[2].swizzle != BI_SWIZZLE_H00 &&
-           I->src[2].swizzle != BI_SWIZZLE_H11))
+      if (fuse && IS_MUX(I) &&
+          va_try_fuse_csel(COND(I), I, !high[I->dest[0].value], srcs))
+         fusable[I->src[2].value]++;
+   }
+
+   bi_foreach_instr_global_safe(ctx, I) {
+      if (!IS_MUX(I) || !bi_is_ssa(I->src[2]))
          continue;
 
-      const bi_instr *cond = lut[I->src[2].value];
-      if (cond && cond->nr_dests == 1 && va_is_replicated_cmp(cond))
+      const bi_instr *cmp = COND(I);
+      const unsigned n = fusable[I->src[2].value];
+
+      if (n && n == uses[I->src[2].value] && n <= 4) {
+         ASSERTED bool ok =
+            va_try_fuse_csel(cmp, I, !high[I->dest[0].value], srcs);
+         assert(ok);
+
+         bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
+         bi_instr *csel = bi_csel_u32_to(&b, I->dest[0], srcs[0], srcs[1],
+                                         srcs[2], srcs[3], cmp->cmpf);
+         bi_set_opcode(csel, va_csel_for_cmp(cmp->op));
+         bi_remove_instruction(I);
+         progress = true;
+         continue;
+      }
+
+      if (I->op == BI_OPCODE_MUX_V2I16 && I->mux == BI_MUX_INT_ZERO &&
+          !I->src[2].offset &&
+          (I->src[2].swizzle == BI_SWIZZLE_H00 ||
+           I->src[2].swizzle == BI_SWIZZLE_H11) &&
+          cmp && cmp->nr_dests == 1 && va_is_replicated_cmp(cmp))
          I->src[2].swizzle = BI_SWIZZLE_H01;
    }
 
+#undef IS_MUX
+#undef COND
+
+   ralloc_free(fusable);
+   ralloc_free(uses);
+   ralloc_free(high);
    ralloc_free(lut);
+
+   if (progress)
+      bi_opt_dce(ctx, false);
 }
 
 void

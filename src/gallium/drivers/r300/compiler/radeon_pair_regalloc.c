@@ -18,6 +18,7 @@
 #include "radeon_compiler_util.h"
 #include "radeon_dataflow.h"
 #include "radeon_regalloc.h"
+#include "radeon_swizzle.h"
 #include "radeon_variable.h"
 
 static void
@@ -26,22 +27,15 @@ scan_read_callback(void *data, struct rc_instruction *inst, rc_register_file fil
 {
    struct regalloc_state *s = data;
    struct register_info *reg;
-   unsigned int i;
 
-   if (file != RC_FILE_INPUT)
+   if (file != RC_FILE_INPUT || !mask)
       return;
 
    s->Input[index].Used = 1;
    reg = &s->Input[index];
-
-   for (i = 0; i < 4; i++) {
-      if (!((mask >> i) & 0x1)) {
-         continue;
-      }
-      reg->Live[i].Used = 1;
-      reg->Live[i].Start = 0;
-      reg->Live[i].End = s->LoopEnd > inst->IP ? s->LoopEnd : inst->IP;
-   }
+   reg->Writemask |= mask;
+   reg->Live.Used = true;
+   reg->Live.End = MAX2(s->LoopEnd, inst->IP);
 }
 
 static void
@@ -120,7 +114,7 @@ variable_get_class_read_cb(void *userdata, struct rc_instruction *inst,
 
    assert(inst->Type == RC_INSTRUCTION_PAIR);
    /* The opcode is unimportant, we can't have TEX here. */
-   if (!d->c->SwizzleCaps->IsNative(RC_OPCODE_MAD, reg)) {
+   if (!rc_swizzle_is_native(d->c, RC_OPCODE_MAD, reg)) {
       *d->can_change_writemask = 0;
    }
 }
@@ -212,7 +206,7 @@ variable_get_class(struct rc_variable *variable, const struct rc_class *classes)
          can_change_writemask = 0;
       }
    }
-   util_dynarray_foreach(readers, struct rc_reader *, reader_ptr) {
+   util_dynarray_foreach (readers, struct rc_reader *, reader_ptr) {
       struct rc_reader *r = *reader_ptr;
       if (r->Inst->Type == RC_INSTRUCTION_PAIR) {
          if (r->U.P.Arg->Source == RC_PAIR_PRESUB_SRC) {
@@ -278,17 +272,6 @@ do_advanced_regalloc(struct regalloc_state *s)
       rc_for_all_reads_mask(inst, scan_read_callback, s);
    }
 
-   /* Compute the writemask for inputs. */
-   for (i = 0; i < s->NumInputs; i++) {
-      unsigned int chan, writemask = 0;
-      for (chan = 0; chan < 4; chan++) {
-         if (s->Input[i].Live[chan].Used) {
-            writemask |= (1 << chan);
-         }
-      }
-      s->Input[i].Writemask = writemask;
-   }
-
    graph = ra_alloc_interference_graph(ra_state->regs, node_count + s->NumInputs);
 
    for (node_index = 0; node_index < node_count; node_index++) {
@@ -304,7 +287,7 @@ do_advanced_regalloc(struct regalloc_state *s)
       }
       for (node_index = 0; node_index < node_count; node_index++) {
          struct rc_variable *var = rc_variable_list_element(variables, node_index);
-         if (rc_overlap_live_intervals_array(s->Input[i].Live, var->Live)) {
+         if (rc_live_intervals_overlap(&s->Input[i].Live, &var->Live)) {
             ra_add_node_interference(graph, node_index, node_count + input_node);
          }
       }
@@ -340,19 +323,11 @@ do_advanced_regalloc(struct regalloc_state *s)
    ralloc_free(graph);
 }
 
-/**
- * @param user This parameter should be a pointer to an integer value.  If this
- * integer value is zero, then a simple register allocator will be used that
- * only allocates space for input registers (\sa do_regalloc_inputs_only).  If
- * user is non-zero, then the regular register allocator will be used
- * (\sa do_regalloc).
- */
 void
-rc_pair_regalloc(struct radeon_compiler *cc, void *user)
+rc_pair_regalloc(struct radeon_compiler *cc)
 {
    struct r300_fragment_program_compiler *c = (struct r300_fragment_program_compiler *)cc;
    struct regalloc_state s;
-   int *do_full_regalloc = (int *)user;
 
    memset(&s, 0, sizeof(s));
    s.C = cc;
@@ -367,7 +342,7 @@ rc_pair_regalloc(struct radeon_compiler *cc, void *user)
    rc_recompute_ips(s.C);
 
    c->AllocateHwInputs(c, &alloc_input_simple, &s);
-   if (*do_full_regalloc) {
+   if (!cc->disable_optimizations) {
       do_advanced_regalloc(&s);
    } else {
       s.Simple = 1;

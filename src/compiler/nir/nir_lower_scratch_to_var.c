@@ -56,14 +56,18 @@ lower_scratch_to_var(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_variable *scratch = data;
    b->cursor = nir_before_instr(&intr->instr);
 
+   /* udiv_aligned_4 takes 32-bit offsets. Generic pointers (62bit_generic) give
+    * 64-bit ones, with nothing but the address space tag in the upper half.
+    */
+
    if (intr->intrinsic == nir_intrinsic_store_scratch) {
-      nir_def *index = nir_udiv_aligned_4(b, intr->src[1].ssa);
+      nir_def *index = nir_udiv_aligned_4(b, nir_u2u32(b, intr->src[1].ssa));
       nir_def *value = intr->src[0].ssa;
 
       index = nir_u2uN(b, index, nir_get_ptr_bitsize(b->shader));
       nir_store_array_var(b, scratch, index, value, nir_component_mask(1));
    } else if (intr->intrinsic == nir_intrinsic_load_scratch) {
-      nir_def *index = nir_udiv_aligned_4(b, intr->src[0].ssa);
+      nir_def *index = nir_udiv_aligned_4(b, nir_u2u32(b, intr->src[0].ssa));
 
       index = nir_u2uN(b, index, nir_get_ptr_bitsize(b->shader));
       nir_def_rewrite_uses(&intr->def, nir_load_array_var(b, scratch, index));

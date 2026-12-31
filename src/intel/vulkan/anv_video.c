@@ -203,6 +203,9 @@ static VkResult
 video_profile_supported(struct anv_physical_device *pdevice,
                   const VkVideoProfileInfoKHR *profile)
 {
+   if (!(pdevice->video_codec_ops & profile->videoCodecOperation))
+      return VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR;
+
    VkResult result = vk_video_is_profile_supported(profile);
    if (result != VK_SUCCESS)
       return result;
@@ -302,9 +305,6 @@ video_profile_supported(struct anv_physical_device *pdevice,
    case VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR: {
       const struct VkVideoEncodeAV1ProfileInfoKHR *av1_enc_profile =
          vk_find_struct_const(profile->pNext, VIDEO_ENCODE_AV1_PROFILE_INFO_KHR);
-
-      if (pdevice->info.verx10 != 125)
-         return VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR;
 
       if (av1_enc_profile->stdProfile != STD_VIDEO_AV1_PROFILE_MAIN)
          return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
@@ -460,9 +460,8 @@ anv_GetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice physicalDevice,
       vk_find_struct(pCapabilities->pNext, VIDEO_ENCODE_INTRA_REFRESH_CAPABILITIES_KHR);
 
    if (ir_caps) {
-      if (pdevice->info.ver >= 12 &&
-          (pVideoProfile->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR ||
-           pVideoProfile->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR)) {
+      if (anv_video_encode_intra_refresh_ops(pdevice) &
+          pVideoProfile->videoCodecOperation) {
          ir_caps->intraRefreshModes = VK_VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_BASED_BIT_KHR |
                                       VK_VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_ROW_BASED_BIT_KHR |
                                       VK_VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_COLUMN_BASED_BIT_KHR;
@@ -487,7 +486,8 @@ anv_GetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice physicalDevice,
          ext->flags = VK_VIDEO_ENCODE_H264_CAPABILITY_HRD_COMPLIANCE_BIT_KHR |
                       VK_VIDEO_ENCODE_H264_CAPABILITY_PER_PICTURE_TYPE_MIN_MAX_QP_BIT_KHR;
          ext->maxLevelIdc = STD_VIDEO_H264_LEVEL_IDC_5_1;
-         ext->maxSliceCount = 1;
+         ext->maxSliceCount = pdevice->info.platform >= INTEL_PLATFORM_KBL ?
+                              ANV_VIDEO_H264_MAX_NUM_SLICES : 1;
          ext->maxPPictureL0ReferenceCount = 8;
          ext->maxBPictureL0ReferenceCount = 8;
          ext->maxL1ReferenceCount = 1;

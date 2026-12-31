@@ -796,11 +796,18 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
                         A5XX_RB_STENCILREFMASK_BF_STENCILREF(sr->ref_value[1]));
    }
 
-   if (dirty & (FD_DIRTY_ZSA | FD_DIRTY_RASTERIZER | FD_DIRTY_PROG)) {
+   if (dirty & (FD_DIRTY_ZSA | FD_DIRTY_RASTERIZER | FD_DIRTY_PROG |
+                FD_DIRTY_BLEND)) {
       struct fd5_zsa_stateobj *zsa = fd5_zsa_stateobj(ctx->zsa);
-      bool fragz = !fp->fs.early_fragment_tests &&
-                   (fp->no_earlyz || fp->has_kill ||
-                    zsa->base.alpha_enabled || fp->writes_pos);
+      bool fragz =
+         !fp->fs.early_fragment_tests &&
+         (fp->no_earlyz || fp->has_kill || zsa->base.alpha_enabled ||
+          fp->writes_pos || fp->writes_smask || ctx->blend->alpha_to_coverage);
+      enum a5xx_ztest_mode zmode = A5XX_EARLY_Z;
+      if (fragz) {
+         zmode = fp->fragcoord_compmask != 0 ? A5XX_LATE_Z_FRAGCOORD
+                                             : A5XX_LATE_Z;
+      }
 
       OUT_PKT4(ring, REG_A5XX_RB_DEPTH_CNTL, 1);
       OUT_RING(ring, zsa->rb_depth_cntl |
@@ -808,14 +815,10 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
                              A5XX_RB_DEPTH_CNTL_Z_CLAMP_ENABLE));
 
       OUT_PKT4(ring, REG_A5XX_RB_DEPTH_PLANE_CNTL, 1);
-      OUT_RING(ring, COND(fragz, A5XX_RB_DEPTH_PLANE_CNTL_FRAG_WRITES_Z) |
-                        COND(fragz && fp->fragcoord_compmask != 0,
-                             A5XX_RB_DEPTH_PLANE_CNTL_UNK1));
+      OUT_RING(ring, A5XX_RB_DEPTH_PLANE_CNTL_Z_MODE(zmode));
 
       OUT_PKT4(ring, REG_A5XX_GRAS_SU_DEPTH_PLANE_CNTL, 1);
-      OUT_RING(ring, COND(fragz, A5XX_GRAS_SU_DEPTH_PLANE_CNTL_FRAG_WRITES_Z) |
-                        COND(fragz && fp->fragcoord_compmask != 0,
-                             A5XX_GRAS_SU_DEPTH_PLANE_CNTL_UNK1));
+      OUT_RING(ring, A5XX_GRAS_SU_DEPTH_PLANE_CNTL_Z_MODE(zmode));
    }
 
    /* NOTE: scissor enabled bit is part of rasterizer state: */
@@ -1040,7 +1043,7 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
 
    if (!emit->streamout_mask && info->num_outputs) {
       OUT_PKT7(ring, CP_CONTEXT_REG_BUNCH, 4);
-      OUT_RING(ring, REG_A5XX_VPC_SO_CNTL);
+      OUT_RING(ring, REG_A5XX_VPC_SO_MAPPING_WPTR);
       OUT_RING(ring, 0);
       OUT_RING(ring, REG_A5XX_VPC_SO_BUF_CNTL);
       OUT_RING(ring, 0);

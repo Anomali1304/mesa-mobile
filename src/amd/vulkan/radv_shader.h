@@ -16,6 +16,7 @@
 #include "util/u_math.h"
 #include "vulkan/vulkan.h"
 #include "ac_binary.h"
+#include "ac_gpu_info.h"
 #include "ac_shader_util.h"
 #include "amd_family.h"
 #include "radv_constants.h"
@@ -33,9 +34,7 @@
 
 struct radv_physical_device;
 struct radv_device;
-struct radv_shader_abort_data;
-struct radv_shader_args;
-struct radv_shader_args;
+struct radv_shader_stage;
 struct radv_serialized_shader_arena_block;
 struct nir_parameter;
 typedef struct nir_parameter nir_parameter;
@@ -115,6 +114,7 @@ struct radv_ps_epilog_key {
    uint32_t colors_written;
    uint8_t color_map[MAX_RTS];
    uint8_t spi_shader_z_format : 4;
+   bool wave32 : 1;
    bool mrt0_is_dual_src : 1;
    bool has_depth_output : 1;
    bool has_stencil_output : 1;
@@ -124,7 +124,7 @@ struct radv_ps_epilog_key {
    bool lower_1bit_sample_mask_to_discard : 1;
    bool alpha_to_coverage_via_mrtz : 1;
    bool alpha_to_one : 1;
-   uint32_t reserved : 19;
+   uint32_t reserved : 18;
 };
 
 struct radv_spirv_to_nir_options {
@@ -142,7 +142,8 @@ struct radv_graphics_state_key {
    uint32_t dynamic_provoking_vtx_mode : 1;
    uint32_t smooth_lines_may_be_enabled : 1;
    uint32_t dcc_decompress_gfx11 : 1;
-   uint32_t reserved : 13;
+   uint32_t has_vrs_ds_export_bug : 1;
+   uint32_t reserved : 12;
 
    struct {
       uint8_t topology;
@@ -665,14 +666,39 @@ struct radv_compiler_info {
 
    struct radv_ps_epilog_format_info ps_epilog_formats[PIPE_FORMAT_COUNT];
 };
-struct radv_shader_stage;
+
+struct radv_shader_arenas {
+   struct list_head arenas;
+   struct hash_table_u64 *capture_replay_vas;
+   unsigned shift;
+   uint8_t free_list_mask;
+   struct radv_shader_free_list free_list;
+   struct radv_shader_free_list capture_replay_free_list;
+   struct list_head block_obj_pool;
+   mtx_t mutex;
+};
+
+struct radv_shader_upload {
+   mtx_t hw_ctx_mutex;
+   struct radeon_winsys_ctx *hw_ctx;
+   VkSemaphore sem;
+   uint64_t seq;
+   struct list_head dma_submissions;
+   mtx_t dma_submission_list_mutex;
+   cnd_t dma_submission_list_cond;
+};
 
 void radv_optimize_nir(struct nir_shader *shader, bool optimize_conservatively);
 void radv_optimize_nir_algebraic_early(nir_shader *shader);
 void radv_optimize_nir_algebraic_late(nir_shader *shader);
 void radv_optimize_nir_algebraic(nir_shader *shader, bool opt_offsets, bool opt_mqsad, enum amd_gfx_level gfx_level);
 
-struct radv_shader_stage;
+void radv_shader_stage_key_init(const struct radv_compiler_info *compiler_info, uint32_t required_subgroup_size,
+                                struct radv_shader_stage_key *key);
+
+void radv_shader_stage_init(VkShaderStageFlagBits stage, const char *entrypoint, const VkSpecializationInfo *spec_info,
+                            const void *pNext, const struct radv_shader_stage_key *key,
+                            struct radv_shader_stage *out_stage);
 
 nir_shader *radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *stage,
                                      const struct radv_spirv_to_nir_options *options, bool is_internal);
@@ -681,8 +707,6 @@ void radv_init_shader_arenas(struct radv_device *device);
 void radv_destroy_shader_arenas(struct radv_device *device);
 VkResult radv_init_shader_upload_queue(struct radv_device *device);
 void radv_destroy_shader_upload_queue(struct radv_device *device);
-
-struct radv_shader_args;
 
 struct radv_shader_binary_debug_info radv_parse_binary_debug_info(const struct radv_compiler_info *compiler_info,
                                                                   const struct radv_shader_binary *binary);
@@ -709,17 +733,6 @@ char *radv_dump_nir_shaders(const struct radv_compiler_info *compiler_info, stru
                             int shader_count);
 
 VkResult radv_shader_wait_for_upload(struct radv_device *device, uint64_t seq);
-
-struct radv_shader_dma_submission *radv_shader_dma_pop_submission(struct radv_device *device);
-
-void radv_shader_dma_push_submission(struct radv_device *device, struct radv_shader_dma_submission *submission,
-                                     uint64_t seq);
-
-struct radv_shader_dma_submission *
-radv_shader_dma_get_submission(struct radv_device *device, struct radeon_winsys_bo *bo, uint64_t va, uint64_t size);
-
-bool radv_shader_dma_submit(struct radv_device *device, struct radv_shader_dma_submission *submission,
-                            uint64_t *upload_seq_out);
 
 union radv_shader_arena_block *radv_alloc_shader_memory(struct radv_device *device, uint32_t size, bool replayable,
                                                         void *ptr);
@@ -812,6 +825,14 @@ static inline struct radv_shader_part *
 radv_shader_part_from_cache_entry(const void *key)
 {
    return container_of(key, struct radv_shader_part, key);
+}
+
+static inline unsigned
+radv_shader_encode_vgprs(const struct ac_compiler_info *info, unsigned num_vgprs, unsigned wave_size)
+{
+   const unsigned enc_granularity = info->wave64_vgpr_encode_granularity * 64 / wave_size;
+
+   return (num_vgprs - 1) / enc_granularity;
 }
 
 static inline unsigned

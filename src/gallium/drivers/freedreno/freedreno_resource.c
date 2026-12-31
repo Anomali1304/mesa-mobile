@@ -9,6 +9,7 @@
 #include "util/format/u_format.h"
 #include "util/format/u_format_rgtc.h"
 #include "util/format/u_format_zs.h"
+#include "util/libsync.h"
 #include "util/set.h"
 #include "util/u_drm.h"
 #include "util/u_inlines.h"
@@ -183,6 +184,16 @@ __fd_resource_wait(struct fd_context *ctx, struct fd_resource *rsc, unsigned op,
    return ret;
 }
 
+static bool
+is_global_buffer(const struct fd_resource *rsc)
+{
+   const struct pipe_resource *prsc = &rsc->b.b;
+
+   return prsc->target == PIPE_BUFFER &&
+          ((prsc->bind & PIPE_BIND_GLOBAL) ||
+           (prsc->flags & PIPE_RESOURCE_FLAG_FRONTEND_VM));
+}
+
 static void
 realloc_bo(struct fd_resource *rsc, uint32_t size)
 {
@@ -195,7 +206,8 @@ realloc_bo(struct fd_resource *rsc, uint32_t size)
            (prsc->flags & PIPE_RESOURCE_FLAG_MAP_COHERENT),
            FD_BO_CACHED_COHERENT) |
       COND(prsc->bind & PIPE_BIND_SHARED, FD_BO_SHARED) |
-      COND(prsc->bind & PIPE_BIND_SCANOUT, FD_BO_SCANOUT);
+      COND(prsc->bind & PIPE_BIND_SCANOUT, FD_BO_SCANOUT) |
+      COND(prsc->flags & PIPE_RESOURCE_FLAG_FRONTEND_VM, FD_BO_NO_VMA);
 
    if (rsc->bo)
       fd_bo_del(rsc->bo);
@@ -355,7 +367,7 @@ fd_try_shadow_resource(struct fd_context *ctx, struct fd_resource *rsc,
    struct fd_batch *batch;
    bool fallback = false;
 
-   if (prsc->next)
+   if (prsc->next || is_global_buffer(rsc))
       return false;
 
    /* Flush any pending batches writing the resource before we go mucking around
@@ -736,6 +748,9 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
 static void
 invalidate_resource(struct fd_resource *rsc, unsigned usage) assert_dt
 {
+   if (is_global_buffer(rsc))
+      return;
+
    bool needs_flush = pending(rsc, !!(usage & PIPE_MAP_WRITE));
    unsigned op = translate_usage(usage);
 
@@ -750,6 +765,9 @@ invalidate_resource(struct fd_resource *rsc, unsigned usage) assert_dt
 static bool
 valid_range(struct fd_resource *rsc, const struct pipe_box *box)
 {
+   if (is_global_buffer(rsc))
+      return true;
+
    return util_ranges_intersect(&rsc->valid_buffer_range, box->x, box->x + box->width);
 }
 
@@ -801,7 +819,7 @@ resource_transfer_map_unsync(struct pipe_context *pctx,
    uint32_t offset;
    char *buf;
 
-   if ((prsc->target == PIPE_BUFFER) &&
+   if ((prsc->target == PIPE_BUFFER) && !is_global_buffer(rsc) &&
        !(usage & (PIPE_MAP_READ | PIPE_MAP_DIRECTLY | PIPE_MAP_PERSISTENT)) &&
        ((usage & PIPE_MAP_DISCARD_RANGE) || !valid_range(rsc, box)) &&
        fd_bo_prefer_upload(rsc->bo, box->width)) {
@@ -887,7 +905,7 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
        * will trigger a flush!
        */
       if (ctx->screen->reorder && busy && !(usage & PIPE_MAP_READ) &&
-          (usage & PIPE_MAP_DISCARD_RANGE)) {
+          (usage & PIPE_MAP_DISCARD_RANGE) && !is_global_buffer(rsc)) {
 
          /* try shadowing only if it avoids a flush, otherwise staging would
           * be better.
@@ -954,6 +972,14 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
          if (ret)
             return NULL;
       }
+
+      if (rsc->b.is_shared && ctx->in_fence_fd != -1) {
+         int timeout = (usage & PIPE_MAP_DONTBLOCK) ? 0 : -1;
+         if (sync_wait(ctx->in_fence_fd, timeout))
+            return NULL;
+         close(ctx->in_fence_fd);
+         ctx->in_fence_fd = -1;
+      }
    }
 
    return resource_transfer_map_unsync(pctx, prsc, level, usage, box, trans);
@@ -967,7 +993,7 @@ improve_transfer_map_usage(struct fd_context *ctx, struct fd_resource *rsc,
     */
    in_dt
 {
-   if (usage & TC_TRANSFER_MAP_NO_INVALIDATE) {
+   if ((usage & TC_TRANSFER_MAP_NO_INVALIDATE) || is_global_buffer(rsc)) {
       usage &= ~PIPE_MAP_DISCARD_WHOLE_RESOURCE;
    }
 
@@ -1243,9 +1269,13 @@ alloc_resource_struct(struct pipe_screen *pscreen,
 
    pipe_reference_init(&rsc->track->reference, 1);
 
+   bool global = is_global_buffer(rsc);
    bool allow_cpu_storage = (tmpl->target == PIPE_BUFFER) &&
-                            (tmpl->width0 < 0x1000);
+                            (tmpl->width0 < 0x1000) && !global;
    threaded_resource_init(prsc, allow_cpu_storage);
+
+   if (global)
+      rsc->b.is_shared = true;
 
    if (tmpl->target == PIPE_BUFFER)
       rsc->b.buffer_id_unique = util_idalloc_mt_alloc(&screen->buffer_ids);
@@ -1387,6 +1417,13 @@ fd_resource_allocate_and_resolve(struct pipe_screen *pscreen,
 
    if (tmpl->bind & PIPE_BIND_SHARED)
       rsc->b.is_shared = true;
+
+   if (tmpl->flags & PIPE_RESOURCE_FLAG_FRONTEND_VM) {
+      if (tmpl->target != PIPE_BUFFER || !pscreen->resource_assign_vma) {
+         fd_resource_destroy(pscreen, prsc);
+         return NULL;
+      }
+   }
 
    enum fd_layout_type layout =
       get_best_layout(screen, prsc, modifiers, count);
@@ -1601,7 +1638,15 @@ fd_resource_from_handle(struct pipe_screen *pscreen,
       goto fail;
    }
 
-   if (rsc->layout.pitch0 != handle->stride) {
+   /* Make sure the whole resource is backed by the imported BO: */
+   if (rsc->layout.size > fd_bo_size(bo)) {
+      if (FD_DBG(LAYOUT))
+         mesa_loge("invalid size (%" PRIu64 " vs %u) for: %" PRSC_FMT,
+                   rsc->layout.size, fd_bo_size(bo), PRSC_ARGS(tmpl));
+      goto fail;
+   }
+
+   if (tmpl->target != PIPE_BUFFER && rsc->layout.pitch0 != handle->stride) {
       if (FD_DBG(LAYOUT))
          mesa_loge("invalid pitch (%u vs %u) for: %" PRSC_FMT, rsc->layout.pitch0,
                    handle->stride, PRSC_ARGS(tmpl));
@@ -1812,6 +1857,7 @@ fd_resource_from_memobj(struct pipe_screen *pscreen,
 
    /* Share the bo with the memory object. */
    fd_resource_set_bo(rsc, fd_bo_ref(memobj->bo));
+   rsc->valid = true;
 
    return prsc;
 }
@@ -1848,6 +1894,46 @@ fd_memobj_destroy(struct pipe_screen *pscreen,
    free(pmemobj);
 }
 
+static struct pipe_vm_allocation *
+fd_alloc_vm(struct pipe_screen *pscreen, uint64_t start, uint64_t size)
+{
+   struct fd_screen *screen = fd_screen(pscreen);
+
+   if (!fd_device_reserve_iova(screen->dev, start, size))
+      return NULL;
+
+   struct pipe_vm_allocation *alloc = CALLOC_STRUCT(pipe_vm_allocation);
+   if (!alloc) {
+      fd_device_release_iova(screen->dev, start, size);
+      return NULL;
+   }
+
+   alloc->start = start;
+   alloc->size = size;
+
+   return alloc;
+}
+
+static void
+fd_free_vm(struct pipe_screen *pscreen, struct pipe_vm_allocation *alloc)
+{
+   struct fd_screen *screen = fd_screen(pscreen);
+
+   fd_device_release_iova(screen->dev, alloc->start, alloc->size);
+   FREE(alloc);
+}
+
+static bool
+fd_resource_assign_vma(struct pipe_screen *pscreen,
+                       struct pipe_resource *prsc, uint64_t address)
+{
+   struct fd_resource *rsc = fd_resource(prsc);
+
+   assert(prsc->flags & PIPE_RESOURCE_FLAG_FRONTEND_VM);
+
+   return !fd_bo_set_iova(rsc->bo, address);
+}
+
 void
 fd_resource_screen_init(struct pipe_screen *pscreen)
 {
@@ -1862,6 +1948,13 @@ fd_resource_screen_init(struct pipe_screen *pscreen)
    pscreen->resource_get_handle = fd_resource_get_handle;
    pscreen->resource_get_param = fd_resource_get_param;
    pscreen->resource_destroy = u_transfer_helper_resource_destroy;
+
+   uint64_t va_start, va_end;
+   if (fd_device_get_va_range(screen->dev, &va_start, &va_end)) {
+      pscreen->alloc_vm = fd_alloc_vm;
+      pscreen->free_vm = fd_free_vm;
+      pscreen->resource_assign_vma = fd_resource_assign_vma;
+   }
 
    pscreen->transfer_helper =
       u_transfer_helper_create(&transfer_vtbl,

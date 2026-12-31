@@ -1318,7 +1318,9 @@ static const struct intel_device_info intel_device_info_nvl_u_h = {
    XE3_FEATURES,                                                \
    .ver = 35,                                                   \
    .verx10 = 350,                                               \
-   .has_integer_dword_mul = true
+   .has_integer_dword_mul = true,                               \
+   .has_64bit_semaphore_token = true,                           \
+   .has_fp8 = true
 
 #define XE3P_PAT_ENTRIES                                        \
    /* BSpec 71582 (r60903) */                                   \
@@ -1880,6 +1882,12 @@ intel_device_info_apply_workarounds(struct intel_device_info *devinfo)
       devinfo->urb.max_entries[MESA_SHADER_GEOMETRY] = 1792;
    }
 
+   /* On NVLP only release stepping supports 64bit semaphore token. */
+   if (devinfo->platform == INTEL_PLATFORM_NVL_P &&
+       intel_device_info_wa_stepping(devinfo) != INTEL_STEPPING_RELEASE) {
+      devinfo->has_64bit_semaphore_token = false;
+   }
+
    /* Fixes issues with:
     * dEQP-GLES31.functional.geometry_shading.layered.render_with_default_layer_cubemap
     * when running on GFX12 platforms with small EU count.
@@ -1953,6 +1961,21 @@ init_max_scratch_ids(struct intel_device_info *devinfo)
     * scratch space ids.
     */
    unsigned subslices = intel_device_info_dual_subslice_id_bound(devinfo);
+
+   /* For Gfx9, devinfo->subslice_total is the TOTAL number of subslices and
+    * we wish to view that there are 4 subslices per slice instead of the
+    * actual number of subslices per slice. The documentation for 3DSTATE_PS
+    * "Scratch Space Base Pointer" says:
+    *
+    *    "Scratch Space per slice is computed based on 4 sub-slices.  SW
+    *     must allocate scratch space enough so that each slice has 4
+    *     slices allowed."
+    *
+    * According to the other driver team, this applies to compute shaders
+    * as well.  This is not currently documented at all.
+    */
+   if (devinfo->ver >= 9 && devinfo->ver < 11)
+      subslices = MAX2(subslices, 4 * devinfo->num_slices);
    assert(subslices >= devinfo->subslice_total);
 
    unsigned scratch_ids_per_subslice;
@@ -2246,7 +2269,14 @@ intel_device_info_wa_stepping(struct intel_device_info *devinfo)
     * 'compiler_field' in intel_device_info.py
     */
 
-   if (devinfo->platform == INTEL_PLATFORM_PTL) {
+   if (devinfo->platform == INTEL_PLATFORM_NVL_P) {
+      switch (devinfo->revision) {
+      case 0:
+         return INTEL_STEPPING_A0;
+      default:
+         return INTEL_STEPPING_RELEASE;
+      }
+   } else if (devinfo->platform == INTEL_PLATFORM_PTL) {
       switch (devinfo->revision) {
       case 0:
          return INTEL_STEPPING_A0;
@@ -2298,7 +2328,9 @@ intel_device_info_get_max_slm_size(const struct intel_device_info *devinfo)
 {
    uint32_t bytes = 0;
 
-   if (devinfo->verx10 >= 300) {
+   if (devinfo->verx10 >= 350) {
+      bytes = devinfo->slm_size_per_ss_in_kb * 1024;
+   } else if (devinfo->verx10 >= 300) {
       bytes = 128 * 1024;
    } else if (devinfo->verx10 >= 200) {
       bytes = intel_device_info_get_max_preferred_slm_size(devinfo);
@@ -2314,7 +2346,14 @@ intel_device_info_get_max_preferred_slm_size(const struct intel_device_info *dev
 {
    uint32_t k_bytes = 0;
 
-   if (devinfo->verx10 >= 300) {
+   if (devinfo->verx10 >= 350) {
+      /* GT_DEV_SLM_PER_SS(max preferred slm size) and
+       * GT_DEV_SLM_PER_THREADGROUP(max slm size)
+       * are the same for Xe3P, so we can reuse
+       * max slm size as max preferred slm size for Xe3P.
+       */
+      k_bytes = devinfo->slm_size_per_ss_in_kb;
+   } else if (devinfo->verx10 >= 300) {
       k_bytes = 192;
    } else if (devinfo->verx10 >= 200) {
       if (intel_needs_workaround(devinfo, 16018610683))

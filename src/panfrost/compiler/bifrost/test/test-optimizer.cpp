@@ -7,6 +7,10 @@
 #include "bi_test.h"
 #include "compiler.h"
 
+extern "C" {
+#include "bifrost_nir.h"
+}
+
 #include <gtest/gtest.h>
 
 static void
@@ -625,4 +629,89 @@ TEST_F(Optimizer, Int16ToFloat32)
       CASE(bi_u32_to_f32_to(b, reg, bi_u16_to_u32(b, bi_half(x, i))),
            bi_u16_to_f32_to(b, reg, bi_half(x, i)));
    }
+}
+
+class NarrowSelect : public testing::Test {
+ protected:
+   nir_builder b;
+   nir_def *cond, *small, *wide;
+
+   void SetUp() override
+   {
+      glsl_type_singleton_init_or_ref();
+      static const nir_shader_compiler_options options = {};
+      b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options,
+                                         "narrow select");
+      cond = nir_undef(&b, 1, 1);
+      small = nir_undef(&b, 1, 16);
+      wide = nir_undef(&b, 1, 32);
+   }
+
+   void TearDown() override
+   {
+      ralloc_free(b.shader);
+      glsl_type_singleton_decref();
+   }
+
+   void check_arm(bool first)
+   {
+      nir_def *up = nir_f2f32(&b, small);
+      nir_def *sel = nir_bcsel(&b, cond, first ? up : wide, first ? wide : up);
+      nir_def *out = nir_fneg(&b, nir_f2f16(&b, sel));
+      ASSERT_TRUE(bifrost_nir_opt_mediump_compare(b.shader));
+      nir_validate_shader(b.shader, "after narrowing select");
+
+      nir_scalar result = nir_scalar_chase_alu_src(nir_get_scalar(out, 0), 0);
+      ASSERT_TRUE(nir_scalar_is_alu(result));
+      ASSERT_EQ(nir_scalar_alu_op(result), nir_op_bcsel);
+      EXPECT_EQ(result.def->bit_size, 16);
+      EXPECT_EQ(nir_scalar_chase_alu_src(result, 0).def, cond);
+      EXPECT_EQ(nir_scalar_chase_alu_src(result, first ? 1 : 2).def, small);
+      nir_scalar other = nir_scalar_chase_alu_src(result, first ? 2 : 1);
+      ASSERT_TRUE(nir_scalar_is_alu(other));
+      ASSERT_EQ(nir_scalar_alu_op(other), nir_op_f2f16);
+      EXPECT_EQ(nir_scalar_chase_alu_src(other, 0).def, wide);
+   }
+};
+
+TEST_F(NarrowSelect, TrueArm)
+{
+   check_arm(true);
+}
+
+TEST_F(NarrowSelect, FalseArm)
+{
+   check_arm(false);
+}
+
+TEST_F(NarrowSelect, KeepExplicitRounding)
+{
+   nir_def *sel = nir_bcsel(&b, cond, nir_f2f32(&b, small), wide);
+   nir_f2f16_rtz(&b, sel);
+   EXPECT_FALSE(bifrost_nir_opt_mediump_compare(b.shader));
+}
+
+TEST_F(NarrowSelect, KeepWideReader)
+{
+   nir_def *sel = nir_bcsel(&b, cond, wide, nir_f2f32(&b, small));
+   nir_f2f16(&b, sel);
+   nir_fneg(&b, sel);
+   EXPECT_FALSE(bifrost_nir_opt_mediump_compare(b.shader));
+}
+
+TEST_F(NarrowSelect, KeepFlush)
+{
+   b.shader->info.float_controls_execution_mode |=
+      FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16;
+   nir_def *up = nir_f2f32(&b, small);
+   nir_f2f16(&b, up);
+   nir_f2f16(&b, nir_bcsel(&b, cond, up, wide));
+   EXPECT_FALSE(bifrost_nir_opt_mediump_compare(b.shader));
+}
+
+TEST_F(NarrowSelect, RoundTrip)
+{
+   nir_def *out = nir_fneg(&b, nir_f2f16(&b, nir_f2f32(&b, small)));
+   ASSERT_TRUE(bifrost_nir_opt_mediump_compare(b.shader));
+   EXPECT_EQ(nir_scalar_chase_alu_src(nir_get_scalar(out, 0), 0).def, small);
 }

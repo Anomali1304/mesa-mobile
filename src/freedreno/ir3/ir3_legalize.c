@@ -32,7 +32,14 @@ struct ir3_legalize_ctx {
    struct ir3_shader_variant *so;
    mesa_shader_stage type;
    int max_bary;
-   bool early_input_release;
+
+   /* The block in which varyings will be released using (ei). It's the last
+    * block that contains input instructions that still dominates the end block
+    * as (ei) needs to happen in uniform control flow. If there is no such block
+    * (e.g., the last input happens in control flow), it's NULL and varyings are
+    * implicitly released at the end of the shader.
+    */
+   struct ir3_block *input_release_block;
    bool has_inputs;
    bool has_tex_prefetch;
 };
@@ -232,9 +239,6 @@ sync_update(struct ir3_legalize_state *state, struct ir3_compiler *compiler,
 
    bool n_is_scalar_alu = is_scalar_alu(n, compiler);
 
-   if (is_sfu(n) || n->opc == OPC_SHFL)
-      regmask_set(&state->needs_ss, n->dsts[0]);
-
    foreach_dst (dst, n) {
       if (dst->flags & IR3_REG_SHARED) {
          if (n_is_scalar_alu) {
@@ -252,25 +256,16 @@ sync_update(struct ir3_legalize_state *state, struct ir3_compiler *compiler,
       }
    }
 
-   if (is_tex_or_prefetch(n) && !has_dummy_dst(n)) {
-      regmask_set(&state->needs_sy, n->dsts[0]);
-   } else if ((n->opc == OPC_RESINFO || n->opc == OPC_RESBASE) && !has_dummy_dst(n)) {
+   /* The scalar ALU case for ss-producers is handled above. */
+   if (!n_is_scalar_alu && is_ss_producer(n)) {
       regmask_set(&state->needs_ss, n->dsts[0]);
-   } else if (is_load(n)) {
-      if (is_local_mem_load(n))
-         regmask_set(&state->needs_ss, n->dsts[0]);
-      else
-         regmask_set(&state->needs_sy, n->dsts[0]);
-   } else if (is_atomic(n->opc)) {
-      if (is_bindless_atomic(n->opc)) {
-         regmask_set(&state->needs_sy, n->srcs[2]);
-      } else if (is_global_a3xx_atomic(n->opc) ||
-                 is_global_a6xx_atomic(n->opc)) {
-         regmask_set(&state->needs_sy, n->dsts[0]);
-      } else {
-         regmask_set(&state->needs_ss, n->dsts[0]);
-      }
-   } else if (n->opc == OPC_PUSH_CONSTS_LOAD_MACRO) {
+   }
+
+   if (is_sy_producer(n)) {
+      regmask_set(&state->needs_sy, n->dsts[0]);
+   }
+
+   if (n->opc == OPC_PUSH_CONSTS_LOAD_MACRO) {
       unsigned const_dst = n->push_consts.dst_base;
       unsigned const_size = n->push_consts.src_size * 2;
       BITSET_SET_COUNT(state->needs_ss_for_const, const_dst, const_size);
@@ -722,19 +717,15 @@ legalize_block(struct ir3_legalize_ctx *ctx, struct ir3_block *block)
 
    unsigned input_count = 0;
 
-   foreach_instr (n, &block->instr_list) {
-      if (is_input(n)) {
-         input_count++;
+   if (block == ctx->input_release_block) {
+      foreach_instr (n, &block->instr_list) {
+         if (is_input(n)) {
+            input_count++;
+         }
       }
    }
 
    unsigned inputs_remaining = input_count;
-
-   /* Either inputs are in the first block or we expect inputs to be released
-    * with the end of the program.
-    */
-   assert(input_count == 0 || !ctx->early_input_release ||
-          block == ir3_after_preamble(block->shader));
 
    /* remove all the instructions from the list, we'll be adding
     * them back in as we go
@@ -784,6 +775,11 @@ legalize_block(struct ir3_legalize_ctx *ctx, struct ir3_block *block)
       if ((n->opc == OPC_SHPE) && (ctx->compiler->gen >= 8) &&
           block->in_early_preamble &&
           regmask_get_any_shared(&state->needs_sy)) {
+         last_n = insert_nop_flags(ctx, state, last_n, &build, IR3_INSTR_SY);
+      } else if ((n->opc == OPC_SHPE) && block->in_early_preamble &&
+                 IR3_QUIRK(ctx->compiler, QCTDD11168486_ep_ldc_k_sync) &&
+                 BITSET_TEST_RANGE(state->needs_sy_for_const, 255 * 4,
+                                   BITSET_SIZE(state->needs_sy_for_const) - 1)) {
          last_n = insert_nop_flags(ctx, state, last_n, &build, IR3_INSTR_SY);
       }
 
@@ -864,7 +860,7 @@ legalize_block(struct ir3_legalize_ctx *ctx, struct ir3_block *block)
           is_bindless_atomic(n->opc))
          ctx->so->has_ssbo = true;
 
-      if (ctx->early_input_release && is_input(n)) {
+      if (block == ctx->input_release_block && is_input(n)) {
          last_input_needs_ss |= (n->opc == OPC_LDLV);
 
          assert(inputs_remaining > 0);
@@ -906,7 +902,7 @@ legalize_block(struct ir3_legalize_ctx *ctx, struct ir3_block *block)
       last_n = n;
    }
 
-   assert(inputs_remaining == 0 || !ctx->early_input_release);
+   assert(inputs_remaining == 0 || block != ctx->input_release_block);
 
    if (block == ir3_after_preamble(ctx->so->ir) &&
        ctx->has_tex_prefetch && !ctx->has_inputs) {
@@ -1199,6 +1195,18 @@ opt_jump(struct ir3 *ir)
             continue;
          struct ir3_block *tblock = jumps[i]->cat0.target;
          if (&tblock->node == block->node.next) {
+            /* Move the jump's (ss)/(sy) to the other branch, or to a nop if
+             * there is none.
+             */
+            unsigned sync = jumps[i]->flags & (IR3_INSTR_SS | IR3_INSTR_SY);
+            struct ir3_instruction *other = jumps[1 - i];
+            if (other) {
+               other->flags |= sync;
+            } else if (sync) {
+               struct ir3_builder build =
+                  ir3_builder_at(ir3_before_instr(jumps[i]));
+               ir3_NOP(&build)->flags |= sync;
+            }
             list_delinit(&jumps[i]->node);
             progress = true;
             break;
@@ -1257,6 +1265,26 @@ mark_xvergence_points(struct ir3 *ir)
    foreach_block (block, &ir->block_list) {
       if (block->reconvergence_point || block->wave_reconvergence_point)
          mark_jp(block);
+   }
+}
+
+/* QCTDD04741152: if instruction following prede has (jp)(ss) or (jp)(sy) insert a nop. */
+static void
+fixup_prede_jp_sync(struct ir3 *ir)
+{
+   struct ir3_instruction *prev = NULL;
+   foreach_block (block, &ir->block_list) {
+      struct ir3_instruction *first = ir3_block_get_first_instr(block);
+      if (!first)
+         continue;
+
+      if (prev && prev->opc == OPC_PREDE && (first->flags & IR3_INSTR_JP) &&
+          (first->flags & (IR3_INSTR_SS | IR3_INSTR_SY))) {
+         struct ir3_builder build = ir3_builder_at(ir3_after_instr(prev));
+         ir3_NOP(&build);
+      }
+
+      prev = list_last_entry(&block->instr_list, struct ir3_instruction, node);
    }
 }
 
@@ -2489,6 +2517,9 @@ bool
 ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary,
              bool can_speculate_preamble)
 {
+   /* We need dominance to calculate input_release_block. */
+   ir3_calc_dominance(ir);
+
    struct ir3_legalize_ctx *ctx = rzalloc(ir, struct ir3_legalize_ctx);
    bool progress;
 
@@ -2509,13 +2540,14 @@ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary,
    }
 
    /* We may have failed to pull all input loads into the first block.
-    * In such case at the moment we aren't able to find a better place
-    * to for (ei) than the end of the program.
+    * In such cases, we may still be able to release varyings early if the last
+    * input happens in uniform control flow. If not, we release them at the end.
     * a5xx and a6xx do automatically release varying storage at the end.
     */
-   ctx->early_input_release = true;
+   ctx->input_release_block = NULL;
 
    struct ir3_block *start_block = ir3_after_preamble(ir);
+   struct ir3_block *end_block = ir3_end_block(ir);
 
    /* Gather information to determine whether we can enable early preamble.
     */
@@ -2532,8 +2564,12 @@ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary,
       foreach_instr (instr, &block->instr_list) {
          if (is_input(instr)) {
             ctx->has_inputs = true;
-            if (block != start_block) {
-               ctx->early_input_release = false;
+
+            /* (ei) needs to happen in uniform control flow. As a proxy, use the
+             * last block that has inputs that dominates the end block.
+             */
+            if (ir3_block_dominates(block, end_block)) {
+               ctx->input_release_block = block;
             }
          }
 
@@ -2588,7 +2624,8 @@ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary,
       }
    }
 
-   assert(ctx->early_input_release || ctx->compiler->gen >= 5);
+   assert(!ctx->has_inputs || ctx->input_release_block ||
+          ctx->compiler->gen >= 5);
 
    if (ir3_shader_debug & IR3_DBG_EXPANDRPT) {
       dbg_expand_rpt(ir);
@@ -2668,10 +2705,13 @@ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary,
 
    ir3_insert_alias_tex(ir);
    align_aliases(ir);
+   mark_xvergence_points(ir);
+
+   if (IR3_QUIRK(ir->compiler, QCTDD04741152_prede_jp_sync))
+      fixup_prede_jp_sync(ir);
+
    ir3_count_instructions(ir);
    resolve_jumps(ir);
-
-   mark_xvergence_points(ir);
 
    ralloc_free(ctx);
 

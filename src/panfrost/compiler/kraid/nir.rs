@@ -236,19 +236,6 @@ impl<'a> ShaderFromNir<'a> {
         self.get_swiz_src(src.src.as_def(), &src.swizzle[..usize::from(comps)])
     }
 
-    fn get_src_add_imm(
-        &self,
-        src: &nir_src,
-        imm_bits: u8,
-        imm_sign: bool,
-    ) -> (Src, i64) {
-        unsafe {
-            let add_imm = pan_nir_def_as_add_imm(src.ssa, imm_bits, imm_sign);
-            let src = self.get_swiz_src(&*add_imm.def, &[add_imm.def_comp]);
-            (src, add_imm.imm)
-        }
-    }
-
     fn preload(&mut self, b: &mut impl SSABuilder, reg: PreloadReg) -> SSARef {
         let reg_ref = self.model.preload_reg(reg).expect("Unsupported preload");
         // Must be register-aligned
@@ -1469,6 +1456,7 @@ impl<'a> ShaderFromNir<'a> {
             GLSL_SAMPLER_DIM_2D
             | GLSL_SAMPLER_DIM_MS
             | GLSL_SAMPLER_DIM_EXTERNAL
+            | GLSL_SAMPLER_DIM_EXTERNAL_2D_Y2Y
             | GLSL_SAMPLER_DIM_RECT
             | GLSL_SAMPLER_DIM_SUBPASS
             | GLSL_SAMPLER_DIM_SUBPASS_MS => TexDim::Tex2D,
@@ -1931,11 +1919,16 @@ impl<'a> ShaderFromNir<'a> {
                         });
                     }
                     DataType::V2F16 => {
+                        let submat = |idx: u8| match idx {
+                            0 => F16SubMat::F0,
+                            1 => F16SubMat::F1,
+                            _ => panic!("Invalid MMUL.v2f16 submatrix"),
+                        };
                         b.push_op(OpMMulF32 {
                             dst: dst.into(),
                             src_type: mul_type,
-                            a_submat: F16SubMat::F0,
-                            b_submat: F16SubMat::F0,
+                            a_submat: submat(intrin.submat_a()),
+                            b_submat: submat(intrin.submat_b()),
                             a: src_a,
                             b: src_b,
                             c: src_c,
@@ -2003,40 +1996,33 @@ impl<'a> ShaderFromNir<'a> {
             }
             nir_intrinsic_ddx
             | nir_intrinsic_ddx_fine
-            | nir_intrinsic_ddx_coarse
             | nir_intrinsic_ddy
-            | nir_intrinsic_ddy_fine
-            | nir_intrinsic_ddy_coarse => {
+            | nir_intrinsic_ddy_fine => {
                 let dst_type = DataType::get(
                     intrin.def.num_components,
                     NumericType::Float,
                     intrin.def.bit_size,
                 );
                 let axis = match intrin.intrinsic {
-                    nir_intrinsic_ddx
-                    | nir_intrinsic_ddx_fine
-                    | nir_intrinsic_ddx_coarse => DerivativeAxis::X,
-                    nir_intrinsic_ddy
-                    | nir_intrinsic_ddy_fine
-                    | nir_intrinsic_ddy_coarse => DerivativeAxis::Y,
+                    nir_intrinsic_ddx | nir_intrinsic_ddx_fine => {
+                        DerivativeAxis::X
+                    }
+                    nir_intrinsic_ddy | nir_intrinsic_ddy_fine => {
+                        DerivativeAxis::Y
+                    }
                     _ => unreachable!(),
                 };
-                let coarse = matches!(
-                    intrin.intrinsic,
-                    nir_intrinsic_ddx_coarse | nir_intrinsic_ddy_coarse
-                );
                 let sign_is_ignored =
                     unsafe { nir_def_all_uses_ignore_sign_bit(&intrin.def) };
                 let ssa = b.derivative(
                     dst_type,
                     self.get_src(&srcs[0]),
                     axis,
-                    coarse,
                     sign_is_ignored,
                 );
                 self.set_ssa(&intrin.def, vec![ssa]);
             }
-            nir_intrinsic_global_atomic => {
+            nir_intrinsic_global_atomic_pan => {
                 let atom_op = match intrin.atomic_op() {
                     nir_atomic_op_iadd => AtomOp::IAdd,
                     nir_atomic_op_imin => AtomOp::SMin,
@@ -2059,7 +2045,8 @@ impl<'a> ShaderFromNir<'a> {
                     self.alloc_ssa(b, &intrin.def).into()
                 };
 
-                let (addr, offset) = self.get_src_add_imm(&srcs[0], 8, false);
+                let addr = self.get_src(&srcs[0]);
+                let offset = intrin.base();
                 let data = self.get_src(&srcs[1]);
                 if let Some(atom1_op) =
                     srcs[1].as_int().and_then(|data| atom_op.as_atom1(data))
@@ -2082,8 +2069,9 @@ impl<'a> ShaderFromNir<'a> {
                     });
                 }
             }
-            nir_intrinsic_global_atomic_swap => {
-                let (addr, offset) = self.get_src_add_imm(&srcs[0], 8, false);
+            nir_intrinsic_global_atomic_swap_pan => {
+                let addr = self.get_src(&srcs[0]);
+                let offset = intrin.base();
                 let cmpr = self.get_src_ssa(&srcs[1]);
                 let data = self.get_src_ssa(&srcs[2]);
                 let data = SSARef::from_iter(
@@ -2169,25 +2157,6 @@ impl<'a> ShaderFromNir<'a> {
                     conversion,
                 });
             }
-            nir_intrinsic_load_global | nir_intrinsic_load_global_constant => {
-                let bits = intrin.def.bit_size * intrin.def.num_components;
-                let (addr, offset) = self.get_src_add_imm(&srcs[0], 16, true);
-                let is_const =
-                    intrin.intrinsic == nir_intrinsic_load_global_constant;
-                let dst = self.alloc_ssa(b, &intrin.def).into();
-                b.push_op(OpLoad {
-                    dst,
-                    dst_type: DataType::i(bits),
-                    is_tls: (intrin.access() & ACCESS_INCLUDE_HELPERS) != 0,
-                    access: if is_const {
-                        MemAccess::Const
-                    } else {
-                        mem_access_from_nir(intrin)
-                    },
-                    addr,
-                    offset: offset.try_into().unwrap(),
-                });
-            }
             nir_intrinsic_load_global_cvt_pan => {
                 assert_eq!(intrin.def.bit_size, intrin.dest_type().bit_size());
                 assert_eq!(intrin.def.num_components, intrin.num_components);
@@ -2198,7 +2167,8 @@ impl<'a> ShaderFromNir<'a> {
                     intrin.def.bit_size,
                 );
 
-                let (addr, offset) = self.get_src_add_imm(&srcs[0], 8, false);
+                let addr = self.get_src(&srcs[0]);
+                let offset = intrin.base();
                 let cvt = self.get_src(&srcs[1]);
                 let dst = self.alloc_ssa(b, &intrin.def).into();
                 b.push_op(OpLdCvt {
@@ -2207,6 +2177,20 @@ impl<'a> ShaderFromNir<'a> {
                     access: mem_access_from_nir(intrin),
                     addr,
                     cvt,
+                    offset: offset.try_into().unwrap(),
+                });
+            }
+            nir_intrinsic_load_global_pan => {
+                let bits = intrin.def.bit_size * intrin.def.num_components;
+                let addr = self.get_src(&srcs[0]);
+                let offset = intrin.base();
+                let dst = self.alloc_ssa(b, &intrin.def).into();
+                b.push_op(OpLoad {
+                    dst,
+                    dst_type: DataType::i(bits),
+                    is_tls: (intrin.access() & ACCESS_INCLUDE_HELPERS) != 0,
+                    access: mem_access_from_nir(intrin),
+                    addr,
                     offset: offset.try_into().unwrap(),
                 });
             }
@@ -2294,17 +2278,41 @@ impl<'a> ShaderFromNir<'a> {
                     handle,
                 });
             }
-            nir_intrinsic_read_invocation => {
-                assert_eq!(intrin.def.bit_size * intrin.def.num_components, 32);
+            nir_intrinsic_clper_pan
+            | nir_intrinsic_clper_xor_pan
+            | nir_intrinsic_clper_accum_pan
+            | nir_intrinsic_clper_shift_pan
+            | nir_intrinsic_clper_rotate_pan => {
                 let data = self.get_src(&srcs[0]);
                 let lane = self.get_src(&srcs[1]).byte(0);
                 let dst = self.alloc_ssa(b, &intrin.def).into();
-                let subgroup = self.model.subgroup_size().try_into().unwrap();
+                let cluster_size = u8::try_from(intrin.cluster_size()).unwrap();
+                let subgroup = if cluster_size > 0 {
+                    cluster_size.try_into().unwrap()
+                } else {
+                    self.model.subgroup_size().try_into().unwrap()
+                };
+                let lane_op = match intrin.intrinsic {
+                    nir_intrinsic_clper_pan => ClperLaneOp::None,
+                    nir_intrinsic_clper_xor_pan => ClperLaneOp::Xor,
+                    nir_intrinsic_clper_accum_pan => ClperLaneOp::Accumulate,
+                    nir_intrinsic_clper_shift_pan => ClperLaneOp::Shift,
+                    nir_intrinsic_clper_rotate_pan => ClperLaneOp::Rotate,
+                    _ => panic!("Invalid lane op"),
+                };
+                let inactive = if let Some(val) = srcs[2].comp_as_uint(0) {
+                    ClperInactiveResult::from_bits(val.try_into().unwrap())
+                } else {
+                    srcs[2]
+                        .as_undef()
+                        .expect("Source must be a const or an undef");
+                    ClperInactiveResult::Zero
+                };
                 b.push_op(OpClper {
                     dst,
                     subgroup,
-                    lane_op: ClperLaneOp::None,
-                    inactive: ClperInactiveResult::Zero,
+                    lane_op,
+                    inactive,
                     data,
                     lane,
                 });
@@ -2322,8 +2330,7 @@ impl<'a> ShaderFromNir<'a> {
                 });
                 self.info.has_ld_gclk = true;
             }
-            nir_intrinsic_store_global
-            | nir_intrinsic_store_global_psiz_pan => {
+            nir_intrinsic_store_global_psiz_pan => {
                 let bits = srcs[0].bit_size() * srcs[0].num_components();
                 let mut data = self.get_src(&srcs[0]);
                 if bits == 8 {
@@ -2331,17 +2338,58 @@ impl<'a> ShaderFromNir<'a> {
                 } else if bits == 16 {
                     data = data.half(0);
                 }
-                let (addr, offset) = self.get_src_add_imm(&srcs[1], 16, true);
-                let is_psiz =
-                    intrin.intrinsic == nir_intrinsic_store_global_psiz_pan;
+                let addr = self.get_src(&srcs[1]);
+                let offset = intrin.base();
                 b.push_op(OpStore {
                     src_type: DataType::i(bits),
                     is_tls: (intrin.access() & ACCESS_INCLUDE_HELPERS) != 0,
-                    is_psiz,
+                    is_psiz: true,
                     access: mem_access_from_nir(intrin),
                     data,
                     addr,
                     offset: offset.try_into().unwrap(),
+                });
+            }
+            nir_intrinsic_store_global_pan => {
+                let bits = srcs[0].bit_size() * srcs[0].num_components();
+                let mut data = self.get_src(&srcs[0]);
+                if bits == 8 {
+                    data = data.byte(0);
+                } else if bits == 16 {
+                    data = data.half(0);
+                }
+                let addr = self.get_src(&srcs[1]);
+                let offset = intrin.base();
+                b.push_op(OpStore {
+                    src_type: DataType::i(bits),
+                    is_tls: (intrin.access() & ACCESS_INCLUDE_HELPERS) != 0,
+                    is_psiz: false,
+                    access: mem_access_from_nir(intrin),
+                    data,
+                    addr,
+                    offset: offset.try_into().unwrap(),
+                });
+            }
+            nir_intrinsic_store_global_bounded => {
+                assert!(self.model.arch() >= 12);
+
+                let bits = srcs[0].bit_size() * srcs[0].num_components();
+                let mut data = self.get_src(&srcs[0]);
+                if bits == 8 {
+                    data = data.byte(0);
+                } else if bits == 16 {
+                    data = data.half(0);
+                }
+                let addr = self.get_src(&srcs[1]);
+                let offset = self.get_src(&srcs[2]);
+                let bound = self.get_src(&srcs[3]);
+                b.push_op(OpStChecked {
+                    src_type: DataType::i(bits),
+                    access: mem_access_from_nir(intrin),
+                    data,
+                    addr,
+                    offset,
+                    bound,
                 });
             }
             nir_intrinsic_store_global_cvt_pan => {
@@ -2361,7 +2409,8 @@ impl<'a> ShaderFromNir<'a> {
                 } else if bits == 16 {
                     data = data.half(0);
                 }
-                let (addr, offset) = self.get_src_add_imm(&srcs[1], 8, false);
+                let addr = self.get_src(&srcs[1]);
+                let offset = intrin.base();
                 let cvt = self.get_src(&srcs[2]);
                 b.push_op(OpStCvt {
                     src_type,

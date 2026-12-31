@@ -49,6 +49,14 @@ struct jay_opcode_info {
     * uniform control flow
     */
    bool no_mask;
+
+   /** When false: Each source gets implicitly split with the instruction.
+     * When true: Each source goes to a half of the split instruction.
+     */
+   bool split_src;
+
+   /** Whether the operation does cross-lane access */
+   bool shuffle;
 };
 
 extern const struct jay_opcode_info jay_opcode_infos[JAY_NUM_OPCODES];
@@ -66,7 +74,7 @@ const struct jay_opcode_info jay_opcode_infos[JAY_NUM_OPCODES] = {
       .name = "${opcode}",
       .num_srcs = ${op.num_srcs},
       .src_mods = ${bin(op.negate)},
-% for mod in ["sat", "cmod", "side_effects", "_2src_commutative", "no_mask"]:
+% for mod in ["sat", "cmod", "side_effects", "_2src_commutative", "no_mask", "split_src", "shuffle"]:
 % if getattr(op, mod):
       .${mod} = true,
 % endif

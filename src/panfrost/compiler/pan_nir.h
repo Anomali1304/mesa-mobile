@@ -79,7 +79,7 @@ pan_nir_load_va_desc(nir_builder *b, unsigned num_components, unsigned bit_size,
 }
 
 static inline nir_def *
-pan_nir_load_va_buf_cvt(nir_builder *b, nir_def *handle)
+pan_nir_load_va_buf_cvt(nir_builder *b, nir_def *handle, nir_alu_type reg_type)
 {
    /* Dword 7 of the buffer descriptor type is unused by hardware and is
     * reserved for software to do whatever it wants with it.  By convention,
@@ -87,9 +87,28 @@ pan_nir_load_va_buf_cvt(nir_builder *b, nir_def *handle)
     */
    nir_def *cvt = pan_nir_load_va_desc(b, 1, 32, handle, 7 * 4);
 
-   /* CONSTANT 0000 L */
-   nir_def *zero_cvt = nir_imm_int(b, 95 << 12 | 231);
-   cvt = nir_bcsel(b, nir_ieq_imm(b, cvt, 0), zero_cvt, cvt);
+   /* In case of a NullDescriptor, the loaded all-zeroes conversion descriptor
+    * is invalid and cannot be used.
+    * We therefore return a valid conversion descriptor depending on the
+    * reg_type and rely on the OOB memory address from LEA_BUF to read zeroes
+    * and ignore writes.*/
+   nir_def *null_cvt;
+   switch (nir_alu_type_get_base_type(reg_type)) {
+   case nir_type_int:
+   case nir_type_uint:
+   case nir_type_bool:
+      /* R16_UINT RGBA */
+      null_cvt = nir_imm_int(b, 132 << 12);
+      break;
+   case nir_type_float:
+      /* R16_FLOAT RGBA */
+      null_cvt = nir_imm_int(b, 199 << 12);
+      break;
+   default:
+      UNREACHABLE("unexpected nir_alu_type");
+   }
+
+   cvt = nir_bcsel(b, nir_ieq_imm(b, cvt, 0), null_cvt, cvt);
 
    return cvt;
 }
@@ -99,7 +118,8 @@ pan_nir_load_va_buf_size_el(nir_builder *b, nir_def *handle)
 {
    nir_def *size = pan_nir_load_va_desc(b, 1, 32, handle, 1 * 4);
    nir_def *stride = pan_nir_load_va_desc(b, 1, 32, handle, 4 * 4);
-   return nir_udiv(b, size, stride);
+   nir_def *zero = nir_imm_int(b, 0);
+   return nir_bcsel(b, nir_ieq(b, size, zero), zero, nir_udiv(b, size, stride));
 }
 
 static inline nir_def *
@@ -178,57 +198,6 @@ pan_nir_load_va_tex_samples(nir_builder *b, nir_def *handle)
    nir_pop_if(b, nif);
 
    return nir_if_phi(b, samples, zero);
-}
-
-struct pan_nir_add_imm {
-   nir_def *def;
-   uint8_t def_comp;
-   int64_t imm;
-};
-
-static inline struct pan_nir_add_imm
-pan_nir_def_as_add_imm(nir_def *def, uint8_t imm_bits, bool imm_sign)
-{
-   struct pan_nir_add_imm orig = { def };
-
-   nir_scalar s = nir_get_scalar(def, 0);
-   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iadd)
-      return orig;
-
-   nir_scalar x = nir_scalar_chase_alu_src(s, 0);
-   nir_scalar y = nir_scalar_chase_alu_src(s, 1);
-
-   nir_scalar i;
-   if (nir_scalar_is_const(x)) {
-      i = x;
-      s = y;
-   } else if (nir_scalar_is_const(y)) {
-      i = y;
-      s = x;
-   } else {
-      return orig;
-   }
-
-   struct pan_nir_add_imm add_imm = {
-      .def = s.def,
-      .def_comp = (uint8_t)s.comp,
-   };
-
-   if (imm_sign) {
-      int64_t imm = nir_scalar_as_int(i);
-      if (imm < u_intN_min(imm_bits) || imm > u_intN_max(imm_bits))
-         return orig;
-
-      add_imm.imm = imm;
-      return add_imm;
-   } else {
-      uint64_t imm = nir_scalar_as_uint(i);
-      if (imm > u_uintN_max(imm_bits))
-         return orig;
-
-      add_imm.imm = imm;
-      return add_imm;
-   }
 }
 
 bool pan_nir_lower_bool_to_bitsize(nir_shader *shader);
@@ -348,6 +317,7 @@ bool pan_nir_lower_image(nir_shader *nir, unsigned arch);
 bool pan_nir_opt_var_tex(nir_shader *nir, unsigned arch);
 
 bool pan_nir_lower_mem_to_global(nir_shader *nir);
+bool pan_nir_lower_global_base(nir_shader *nir);
 
 nir_alu_type
 pan_unpacked_type_for_format(const struct util_format_description *desc);
@@ -358,7 +328,8 @@ bool pan_nir_lower_framebuffer(nir_shader *shader,
                                unsigned blend_shader_nr_samples,
                                bool broken_ld_special);
 
-bool pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest, unsigned arch,
+bool pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest,
+                              bool no_alpha_to_coverage, unsigned arch,
                               const struct pan_model *model,
                               unsigned fragcolor_nr_cbufs);
 
@@ -377,7 +348,13 @@ bool pan_nir_opt_push_ubo(nir_shader *nir,
                           struct pan_fau_layout *fau,
                           uint32_t *ubo_mask_out);
 
+bool pan_nir_lower_subgroups(nir_shader *nir, unsigned arch);
+
 /* Make a loop exit that cannot change inside the loop unconditional. */
+bool pan_nir_opt_flatten_ifs(nir_shader *shader,
+                             const nir_opt_peephole_select_options *options,
+                             unsigned uniform_limit);
+bool pan_nir_opt_uniform_branches(nir_shader *shader, unsigned min_cost);
 bool pan_nir_opt_invariant_loop_exit(nir_shader *shader);
 
 /* Hoist uniform-only computation (e.g. trig of uniforms) out of the shader

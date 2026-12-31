@@ -339,9 +339,15 @@ panvk_debug_dump_job_status(struct panvk_cmd_buffer *cmdbuf,
  * submission's last atom -- a real sync_file, signalled by kbase. A waited-on
  * imported sync_file becomes a FENCE_WAIT soft atom that the first job atom
  * depends on, so the GPU waits for it instead of the CPU. Every submission's
- * first atom depends (ORDER) on the previous submission's last atom: work on
- * the queue still runs in submission order, a wait on our own earlier work
- * needs nothing, and the shared tiler heap stays serialised.
+ * atoms depend (ORDER) on the previous submission's: work on the queue still
+ * runs in submission order, a wait on our own earlier work needs nothing.
+ *
+ * Overlap: the vertex/tiler work of a render pass may run while fragment jobs
+ * of earlier passes still do, in the other job slot. Each slot is a chain of
+ * its own (panvk_kbase_jm::last); see panvk_batch::overlap_jobs for what may
+ * start early and panvk_kbase_submit_locked() for the dependencies. A
+ * submission's last atom still depends on everything before it, so
+ * submissions complete in order. PANVK_JM_OVERLAP=0 restores the total order.
  *
  * Kernel behaviour relied on (a16w_jm r54p1 source, and fenceprobe on the
  * RS4): an atom number can be reused once its event has been read, or at once
@@ -361,6 +367,7 @@ panvk_debug_dump_job_status(struct panvk_cmd_buffer *cmdbuf,
 #define PANVK_KBASE_ATOM_STRIDE 64 /* base_jd_atom_v2 + MTK BM_2 frame_nr */
 /* The job atoms of one submission, plus a FENCE_WAIT and a DEP atom. */
 #define PANVK_KBASE_MAX_SUB_ATOMS (PANVK_KBASE_MAX_CHAIN + 2)
+#define PANVK_KBASE_OVERLAP_BANKS 2
 /* Each submission in flight holds at least one of the 255 atom numbers. */
 #define PANVK_KBASE_MAX_SUBS 255
 /* From the kbase JM UAPI, mali_base_jm_kernel.h (r54p1). */
@@ -407,7 +414,14 @@ struct panvk_kbase_base_fence {
 struct panvk_kbase_job {
    uint64_t jc;
    uint32_t core_req;
-   bool overlap_second;
+   /* Vertex/tiler/compute chains only: wait for every earlier fragment job
+    * (else only for the last one on the same heap and for the last one that
+    * writes buffers), see panvk_batch::overlap_jobs. */
+   bool wait_frag;
+   /* Fragment jobs only: writes buffers. */
+   bool frag_writes;
+   /* Tiler heap and scratch memory in use, -1: none. */
+   int8_t bank;
    /* PANVK_FAULT_REPORT: what the atom carries (0076). */
    struct panvk_cmd_buffer *cmdbuf;
    struct panvk_batch *batch;
@@ -463,6 +477,23 @@ enum panvk_kbase_atom_use {
    PANVK_KBASE_ATOM_AUX, /* an export's FENCE_TRIGGER, freed by its event */
 };
 
+/* An atom that later ones may have to wait for. Atom numbers are reserved
+ * until their submission retires, after that there is nothing to wait for. */
+struct panvk_kbase_dep {
+   uint64_t seqno; /* submission, 0: none */
+   uint64_t order; /* fragment jobs: position in the fragment chain */
+   uint8_t atom;
+};
+
+/* PANVK_JM_OVERLAP_CTRL, broken on purpose, one bit per rule that keeps the
+ * overlap safe (tools: vkoverlap has a failing case for each). */
+enum panvk_overlap_ctrl {
+   PANVK_OVERLAP_CTRL_FRAG_WRITES = 1, /* ignore buffers written in fragments */
+   PANVK_OVERLAP_CTRL_VTX_BLOCKS = 2,  /* vertex shaders read images early */
+   PANVK_OVERLAP_CTRL_OTHER_JOBS = 4,  /* compute, copies... start early */
+   PANVK_OVERLAP_CTRL_ONE_HEAP = 8,    /* a heap in use is used again */
+};
+
 struct panvk_kbase_jm {
    int fd;
    int wake_fd;
@@ -487,10 +518,27 @@ struct panvk_kbase_jm {
    bool ctrl_no_fence_wait_dep, ctrl_export_early;
    /* Read once at creation (were read on every submit). */
    bool chain_enabled, no_signal;
+   /* The two job slots form a chain each: a vertex/tiler/compute job waits for
+    * the previous one and for the fragment jobs it needs, a fragment job for
+    * its own vertex/tiler job and for the previous fragment job. */
+   struct {
+      struct panvk_kbase_dep vtc, frag;
+      struct panvk_kbase_dep frag_writes; /* last one that wrote buffers */
+      struct panvk_kbase_dep frag_bank[PANVK_KBASE_OVERLAP_BANKS];
+      uint64_t order;
+   } last;
    bool overlap_enabled;
+   uint32_t overlap_ctrl; /* negative controls, enum panvk_overlap_ctrl */
+   uint8_t next_bank;
+   /* Overlap starts with the first submission that has this many render passes
+    * for it: the second heap takes 2 MiB at least, for nothing in most
+    * applications. */
+   unsigned overlap_min;
+   bool overlap_active;
+   /* Bank 0's heap is the device's: batches that take no part use it too. */
    struct {
       struct panvk_priv_bo *heap, *tls, *wls;
-   } overlap_banks[2];
+   } overlap_banks[PANVK_KBASE_OVERLAP_BANKS];
    /* Counted always, printed at destroy with PANVK_KBASE_FENCE_TRACE=1:
     * waits by payload, FENCE_WAIT atoms, exports by outcome. */
    bool trace;
@@ -1086,7 +1134,8 @@ panvk_kbase_handle_event(struct panvk_kbase_jm *k,
                          ev->event_code);
    }
    /* P0: the last atom depends on every other atom of its submission (DATA
-    * chain, the wait by ORDER), so once it reported, all of it has. */
+    * through both slots' chains, the wait by ORDER), so once it reported, all
+    * of it has. */
    if (atom == sub->last)
       sub->terminal = true;
    if (k->lost)
@@ -1357,7 +1406,10 @@ panvk_kbase_submit_locked(struct panvk_kbase_jm *k,
       return VK_SUCCESS;
    }
 
-   const unsigned nr_atoms = n + (wait_fd >= 0) + (n == 0);
+   /* The first job can have to wait for a vertex/tiler job, a fragment job
+    * and the fence, an atom has two dependencies: merge the last two. */
+   const bool merge_wait = n && wait_fd >= 0 && !k->ctrl_no_fence_wait_dep;
+   const unsigned nr_atoms = n + (wait_fd >= 0) + merge_wait + (n == 0);
    uint8_t nums[PANVK_KBASE_MAX_SUB_ATOMS];
    VkResult result =
       panvk_kbase_alloc_atoms(k, nr_atoms, nums, PANVK_KBASE_ATOM_SUB);
@@ -1387,35 +1439,66 @@ panvk_kbase_submit_locked(struct panvk_kbase_jm *k,
       a++;
    }
 
-   /* ORDER on the previous submission and on the wait: a failure there does
+   /* ORDER on the previous submissions and on the wait: a failure there does
     * not cancel this work (an errored fence was waited for like a signalled
-    * one before 8.15, too). */
+    * one before 8.15, too). DATA inside the submission. */
+   const uint64_t new_seqno = k->last_seqno + 1;
+   __typeof__(k->last) last = k->last;
    for (unsigned i = 0; i < n; i++, a++) {
+      const bool is_frag = jobs[i].core_req == 0x01;
+      struct panvk_kbase_dep deps[2] = {last.vtc, last.frag};
+
+      /* The last atom of a submission waits for everything. */
+      if (!is_frag && !jobs[i].wait_frag && i + 1 < n) {
+         deps[1] = (struct panvk_kbase_dep){0};
+         if (jobs[i].bank >= 0 &&
+             !(k->overlap_ctrl & PANVK_OVERLAP_CTRL_ONE_HEAP))
+            deps[1] = last.frag_bank[jobs[i].bank];
+         if (last.frag_writes.order > deps[1].order &&
+             !(k->overlap_ctrl & PANVK_OVERLAP_CTRL_FRAG_WRITES))
+            deps[1] = last.frag_writes;
+      }
+
+      uint8_t dep_atom[2], dep_type[2];
+      for (unsigned d = 0; d < 2; d++) {
+         dep_atom[d] =
+            deps[d].seqno > k->completed_seqno ? deps[d].atom : 0;
+         dep_type[d] = !dep_atom[d]                 ? 0
+                       : deps[d].seqno == new_seqno ? BASE_JD_DEP_TYPE_DATA
+                                                    : BASE_JD_DEP_TYPE_ORDER;
+      }
+
+      if (i == 0 && merge_wait) {
+         k->atom_info[nums[a]] = (struct panvk_kbase_atom_info){0};
+         panvk_kbase_atom(atoms[a], nums[a], 0,
+                          BASE_JD_REQ_DEP | BASE_JD_REQ_EVENT_ONLY_ON_FAILURE,
+                          dep_atom[1], dep_type[1], wait_atom,
+                          BASE_JD_DEP_TYPE_ORDER);
+         dep_atom[1] = nums[a];
+         dep_type[1] = BASE_JD_DEP_TYPE_ORDER;
+         a++;
+      }
+
       uint32_t core_req = jobs[i].core_req;
       if (core_req == 0x16 && jobs[i].batch && jobs[i].batch->has_timestamp)
          core_req |= BASE_JD_REQ_PERMON;
       k->atom_info[nums[a]] = panvk_kbase_job_info(&jobs[i], k->fault_report);
       if (i + 1 < n)
          core_req |= BASE_JD_REQ_EVENT_ONLY_ON_FAILURE;
-      if (i == 0)
-         panvk_kbase_atom(atoms[a], nums[a], jobs[i].jc, core_req, prev,
-                          BASE_JD_DEP_TYPE_ORDER,
-                          k->ctrl_no_fence_wait_dep ? 0 : wait_atom,
-                          BASE_JD_DEP_TYPE_ORDER);
-      else if (jobs[i].overlap_second) {
-         assert(i >= 2 && jobs[i].core_req == 0x16 &&
-                jobs[i - 1].core_req == 0x01 &&
-                jobs[i - 2].core_req == 0x16);
-         panvk_kbase_atom(atoms[a], nums[a], jobs[i].jc, core_req, nums[a - 2],
-                          BASE_JD_DEP_TYPE_DATA, 0, 0);
-      } else if (jobs[i - 1].overlap_second) {
-         assert(i >= 3 && jobs[i].core_req == 0x01);
-         panvk_kbase_atom(atoms[a], nums[a], jobs[i].jc, core_req, nums[a - 1],
-                          BASE_JD_DEP_TYPE_DATA, nums[a - 2],
-                          BASE_JD_DEP_TYPE_DATA);
-      } else
-         panvk_kbase_atom(atoms[a], nums[a], jobs[i].jc, core_req, nums[a - 1],
-                          BASE_JD_DEP_TYPE_DATA, 0, 0);
+      panvk_kbase_atom(atoms[a], nums[a], jobs[i].jc, core_req, dep_atom[0],
+                       dep_type[0], dep_atom[1], dep_type[1]);
+
+      struct panvk_kbase_dep self = {.seqno = new_seqno, .atom = nums[a]};
+      if (is_frag) {
+         self.order = ++last.order;
+         last.frag = self;
+         if (jobs[i].bank >= 0)
+            last.frag_bank[jobs[i].bank] = self;
+         if (jobs[i].frag_writes)
+            last.frag_writes = self;
+      } else {
+         last.vtc = self;
+      }
    }
 
    if (!n) {
@@ -1424,6 +1507,7 @@ panvk_kbase_submit_locked(struct panvk_kbase_jm *k,
       panvk_kbase_atom(atoms[a], nums[a], 0, BASE_JD_REQ_DEP, prev,
                        BASE_JD_DEP_TYPE_ORDER, wait_atom,
                        BASE_JD_DEP_TYPE_ORDER);
+      last.vtc = (struct panvk_kbase_dep){.seqno = new_seqno, .atom = nums[a]};
       a++;
    }
    assert(a == nr_atoms);
@@ -1441,6 +1525,7 @@ panvk_kbase_submit_locked(struct panvk_kbase_jm *k,
       return VK_ERROR_DEVICE_LOST;
    }
 
+   k->last = last;
    if (!k->count)
       k->last_progress_ns = os_time_get_nano(); /* watchdog: work starts */
    assert(k->count < PANVK_KBASE_MAX_SUBS);
@@ -1507,26 +1592,23 @@ panvk_kbase_wait_seqno(struct panvk_kbase_jm *k, uint64_t seqno,
 #if PAN_ARCH == 9
 #define PANVK_OVERLAP_SCRATCH_LIMIT (16u * 1024u * 1024u)
 
+/* See panvk_batch::overlap_jobs. */
 static bool
-panvk_kbase_overlap_eligible(const struct panvk_cmd_buffer *cmdbuf,
+panvk_kbase_overlap_eligible(const struct panvk_kbase_jm *k,
+                              const struct panvk_cmd_buffer *cmdbuf,
                               const struct panvk_batch *batch)
 {
-   if (cmdbuf->state.uses_poly_heap || !batch->vtc_jc.first_tiler ||
-       !batch->vtc_jc.first_job || !batch->frag_jc.first_job ||
-       !batch->tiler.heap_desc.cpu || batch->fb.layer_count != 1 ||
-       batch->tls_total_size > PANVK_OVERLAP_SCRATCH_LIMIT ||
-       batch->wls_total_size > PANVK_OVERLAP_SCRATCH_LIMIT ||
-       util_dynarray_num_elements(&batch->event_ops,
-                                  struct panvk_cmd_event_op))
-      return false;
-
-   util_dynarray_foreach(&batch->jobs, void *, job) {
-      unsigned type = (fa_rd32((const uint8_t *)*job + 16) >> 1) & 0x7f;
-      if (type != MALI_JOB_TYPE_MALLOC_VERTEX && type != MALI_JOB_TYPE_FRAGMENT)
-         return false;
-   }
-
-   return true;
+   return !cmdbuf->state.uses_poly_heap && batch->vtc_jc.first_tiler &&
+          batch->frag_jc.first_job && batch->tiler.heap_desc.cpu &&
+          (batch->overlap_jobs == batch->vtc_jc.job_index ||
+           (k->overlap_ctrl & PANVK_OVERLAP_CTRL_OTHER_JOBS)) &&
+          (!batch->vtx_blocks ||
+           (k->overlap_ctrl & PANVK_OVERLAP_CTRL_VTX_BLOCKS)) &&
+          !batch->has_timestamp &&
+          batch->tls_total_size <= PANVK_OVERLAP_SCRATCH_LIMIT &&
+          batch->wls_total_size <= PANVK_OVERLAP_SCRATCH_LIMIT &&
+          !util_dynarray_num_elements(&batch->event_ops,
+                                      struct panvk_cmd_event_op);
 }
 
 static VkResult
@@ -1552,37 +1634,34 @@ static VkResult
 panvk_kbase_prepare_overlap(struct panvk_kbase_jm *k,
                              const struct vk_queue_submit *submit)
 {
-   unsigned tls_size = 0, wls_size = 0;
-   bool any = false;
+   unsigned tls_size = 0, wls_size = 0, passes = 0;
    for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
       struct panvk_cmd_buffer *cmdbuf =
          container_of(submit->command_buffers[i], struct panvk_cmd_buffer, vk);
-      struct panvk_batch *previous = NULL;
       list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches, node) {
          batch->overlap_bank = 0;
-         if (!panvk_kbase_overlap_eligible(cmdbuf, batch)) {
-            previous = NULL;
+         if (!panvk_kbase_overlap_eligible(k, cmdbuf, batch)) {
+            /* It uses the device's heap, and nothing runs next to it. */
+            if (batch->vtc_jc.first_tiler)
+               k->next_bank = 1;
             continue;
          }
-         if (previous && previous->sync_epoch == batch->sync_epoch) {
-            previous->overlap_bank = 1;
-            batch->overlap_bank = 2;
-            tls_size = MAX3(tls_size, previous->tls_total_size,
-                            batch->tls_total_size);
-            wls_size = MAX3(wls_size, previous->wls_total_size,
-                            batch->wls_total_size);
-            previous = NULL;
-            any = true;
-         } else {
-            previous = batch;
-         }
+         batch->overlap_bank = 1 + k->next_bank;
+         if (!(k->overlap_ctrl & PANVK_OVERLAP_CTRL_ONE_HEAP))
+            k->next_bank = (k->next_bank + 1) % PANVK_KBASE_OVERLAP_BANKS;
+         tls_size = MAX2(tls_size, batch->tls_total_size);
+         wls_size = MAX2(wls_size, batch->wls_total_size);
+         passes++;
       }
    }
-   if (!any)
+   if (!passes)
       return VK_SUCCESS;
+   k->overlap_active |= passes >= k->overlap_min;
+   if (!k->overlap_active)
+      goto serialized;
 
    bool grow = false;
-   for (unsigned i = 0; i < 2; i++) {
+   for (unsigned i = 0; i < PANVK_KBASE_OVERLAP_BANKS; i++) {
       grow |= !k->overlap_banks[i].heap;
       grow |= tls_size && (!k->overlap_banks[i].tls ||
          pan_kmod_bo_size(k->overlap_banks[i].tls->bo) < tls_size);
@@ -1599,7 +1678,7 @@ panvk_kbase_prepare_overlap(struct panvk_kbase_jm *k,
    if (result != VK_SUCCESS)
       return result;
 
-   for (unsigned i = 0; i < 2; i++) {
+   for (unsigned i = 0; i < PANVK_KBASE_OVERLAP_BANKS; i++) {
       if (!k->overlap_banks[i].heap) {
          if (!i) {
             k->overlap_banks[i].heap = panvk_priv_bo_ref(k->dev->tiler_heap);
@@ -1997,21 +2076,20 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
          if (result != VK_SUCCESS)
             return result;
       }
-      bool overlap_second = batch->overlap_bank == 2 && chain->nr_jobs >= 2;
-      if (overlap_second) {
-         const struct panvk_kbase_job *last = &chain->jobs[chain->nr_jobs - 1];
-         overlap_second = last->cmdbuf == cmdbuf &&
-            last->batch->overlap_bank == 1 && last->core_req == 0x01 &&
-            last->batch->sync_epoch == batch->sync_epoch;
-      }
+      const int8_t bank = batch->overlap_bank          ? batch->overlap_bank - 1
+                          : batch->vtc_jc.first_tiler ? 0
+                                                      : -1;
       if (batch->vtc_jc.first_job)
          chain->jobs[chain->nr_jobs++] = (struct panvk_kbase_job){
             .jc = batch->vtc_jc.first_job, .core_req = 0x16,
-            .overlap_second = overlap_second,
+            .wait_frag = !batch->overlap_bank &&
+                         !(k->overlap_ctrl & PANVK_OVERLAP_CTRL_OTHER_JOBS),
+            .bank = bank,
             .cmdbuf = cmdbuf, .batch = batch, .batch_idx = batch_idx};
       if (batch->frag_jc.first_job)
          chain->jobs[chain->nr_jobs++] = (struct panvk_kbase_job){
             .jc = batch->frag_jc.first_job, .core_req = 0x01,
+            .frag_writes = batch->frag_writes, .bank = bank,
             .cmdbuf = cmdbuf, .batch = batch, .batch_idx = batch_idx};
       chain->batches[chain->nr_batches++] = batch;
       batch->issued = true;
@@ -2584,7 +2662,10 @@ panvk_kbase_jm_create(struct panvk_device *device, struct panvk_kbase_jm **out)
    k->chain_enabled = panvk_kbase_chain_enabled();
 #if PAN_ARCH == 9
    k->overlap_enabled = k->chain_enabled &&
-      debug_get_bool_option("PANVK_JM_OVERLAP", false);
+      /* Not enough address space for a second heap otherwise */
+      debug_get_bool_option("PANVK_JM_OVERLAP", sizeof(void *) == 8);
+   k->overlap_ctrl = debug_get_num_option("PANVK_JM_OVERLAP_CTRL", 0);
+   k->overlap_min = debug_get_num_option("PANVK_JM_OVERLAP_MIN", 3);
 #endif
    k->no_signal = pan_env_flag("PANVK_KBASE_NO_SIGNAL") != NULL;
    k->t0_ns = os_time_get_nano();
@@ -2686,7 +2767,7 @@ panvk_kbase_jm_destroy(struct panvk_device *device, struct panvk_kbase_jm *k)
    if (k->chain.wait_fd >= 0)
       close(k->chain.wait_fd);
    panvk_priv_bo_unref(k->p0.bo);
-   for (unsigned i = 0; i < 2; i++) {
+   for (unsigned i = 0; i < PANVK_KBASE_OVERLAP_BANKS; i++) {
       panvk_priv_bo_unref(k->overlap_banks[i].heap);
       panvk_priv_bo_unref(k->overlap_banks[i].tls);
       panvk_priv_bo_unref(k->overlap_banks[i].wls);

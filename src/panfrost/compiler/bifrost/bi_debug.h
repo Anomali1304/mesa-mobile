@@ -45,6 +45,15 @@ bool bifrost_want_debug_info(void);
  * late optimisation loop. Off by default. */
 bool bifrost_late_vectorize(void);
 bool bifrost_no_one_lane(void);
+bool bifrost_no_wide_fuse(void);
+bool bifrost_no_pack_halves(void);
+bool bifrost_no_merge_halves(void);
+bool bifrost_no_position_first(void);
+bool bifrost_no_share_constants(void);
+bool bifrost_no_copy_hints(void);
+bool bifrost_no_tight_ra(void);
+bool bifrost_no_var_remat(void);
+bool bifrost_no_phi_precision(void);
 
 #ifdef __cplusplus
 } /* extern C */

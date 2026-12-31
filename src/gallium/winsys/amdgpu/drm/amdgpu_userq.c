@@ -92,7 +92,7 @@ userq_job_log_thread(void *data)
          userq = &aws->queues[i].userq;
          if (userq->userq_handle) {
             uint64_t last_submitted_job = *userq->wptr_bo_map;
-            uint64_t last_completed_job = *userq->user_fence_ptr;
+            uint64_t last_completed_job = amdgpu_userq_dw_to_native_unit(userq, *userq->user_fence_ptr);
             uint64_t last_write_data_pkt_dbg_count = *userq->write_data_pkt_dbg_count_ptr;
 
             if (userq->last_submitted_job != last_submitted_job ||
@@ -253,10 +253,23 @@ amdgpu_userq_init(struct amdgpu_winsys *aws, struct amdgpu_userq *userq, enum am
                           AMDGPU_USERQ_CREATE_FLAGS_QUEUE_PRIORITY_HIGH :
                           AMDGPU_USERQ_CREATE_FLAGS_QUEUE_PRIORITY_NORMAL_LOW;
 
+   switch (userq->ip_type) {
+   case AMD_IP_GFX:
+      userq->doorbell_index = AMDGPU_USERQ_DOORBELL_INDEX_GFX;
+      break;
+   case AMD_IP_SDMA:
+      userq->doorbell_index = AMDGPU_USERQ_DOORBELL_INDEX_SDMA;
+      break;
+   case AMD_IP_COMPUTE:
+   default:
+      userq->doorbell_index = AMDGPU_USERQ_DOORBELL_INDEX_COMPUTE;
+      break;
+   }
+
    while (1) {
       r = ac_drm_create_userqueue(aws->dev, hw_ip_type,
                                   get_real_bo(amdgpu_winsys_bo(userq->doorbell_bo))->kms_handle,
-                                  AMDGPU_USERQ_DOORBELL_INDEX, ring_va, AMDGPU_USERQ_RING_SIZE,
+                                  userq->doorbell_index, ring_va, AMDGPU_USERQ_RING_SIZE,
                                   amdgpu_bo_get_va(userq->wptr_bo), userq->rptr_va, mqd, priority,
                                   &userq->userq_handle);
       if (r == -EACCES && priority == AMDGPU_USERQ_CREATE_FLAGS_QUEUE_PRIORITY_HIGH) {

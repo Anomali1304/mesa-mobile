@@ -28,31 +28,27 @@
 #include <llvm-c/Support.h>
 
 #include <llvm-c/Analysis.h>
-#if LLVM_VERSION_MAJOR < 17
-#include <llvm-c/Transforms/Scalar.h>
-#include <llvm-c/Transforms/Utils.h>
-#endif
 #include <llvm-c/BitWriter.h>
 
 #include <llvm/ADT/StringMap.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h>
 #include <llvm/ExecutionEngine/Orc/CompileUtils.h>
-#if LLVM_VERSION_MAJOR >= 18
 #include "llvm/ExecutionEngine/Orc/Debugging/DebugInfoSupport.h"
 #include "llvm/ExecutionEngine/Orc/Debugging/PerfSupportPlugin.h"
 #include "llvm/ExecutionEngine/Orc/TargetProcess/JITLoaderPerf.h"
-#endif
 #include <llvm/ExecutionEngine/ObjectCache.h>
 #include "llvm/ExecutionEngine/JITLink/JITLink.h"
+#if LP_USE_MAP_JIT && LLVM_VERSION_MAJOR < 20
+#include <llvm/ExecutionEngine/JITLink/EHFrameSupport.h>
+#if LLVM_VERSION_MAJOR >= 18
+#include <llvm/ExecutionEngine/Orc/EPCEHFrameRegistrar.h>
+#endif
+#endif
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/Casting.h>
-#if LLVM_VERSION_MAJOR >= 18
 #include <llvm/TargetParser/Host.h>
-#else
-#include <llvm/Support/Host.h>
-#endif
 #include <llvm/Support/CBindingWrapping.h>
 #if LLVM_USE_INTEL_JITEVENTS
 #include <llvm/ExecutionEngine/JITEventListener.h>
@@ -61,11 +57,223 @@
 /* conflict with ObjectLinkingLayer.h */
 #include "util/u_memory.h"
 
-#if DETECT_ARCH_RISCV64 == 1 || DETECT_ARCH_RISCV32 == 1 || DETECT_ARCH_LOONGARCH64 == 1 || (defined(_WIN32) && LLVM_VERSION_MAJOR >= 15)
+#if LP_USE_MAP_JIT
+#include <errno.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "util/os_misc.h"
+#endif
+
+#if DETECT_ARCH_RISCV64 == 1 || DETECT_ARCH_RISCV32 == 1 || DETECT_ARCH_LOONGARCH64 == 1 || defined(_WIN32)
 /* use ObjectLinkingLayer (JITLINK backend) */
 #define USE_JITLINK
 #endif
 /* else use old RTDyldObjectLinkingLayer (RuntimeDyld backend) */
+
+#if LP_USE_MAP_JIT
+namespace {
+
+/*
+ * Under the hardened runtime, com.apple.security.cs.allow-jit permits
+ * executable memory only in MAP_JIT regions, and mprotect() cannot change
+ * MAP_JIT pages.  Map each graph as one MAP_JIT range, so that code and data
+ * stay within relocation range of each other.  Then replace the data pages
+ * with ordinary memory.  JITLink writes in place, inside a JIT write window.
+ */
+class MapJITMemoryManager : public llvm::jitlink::JITLinkMemoryManager {
+   struct Mapping {
+      void *Base;
+      size_t Size;
+      std::vector<llvm::orc::shared::WrapperFunctionCall> DeallocActions;
+   };
+
+   /* MemProt is in namespace jitlink before LLVM 16 and in orc after. */
+   template <typename Group>
+   static bool isExec(const Group &AG) {
+      using Prot = decltype(AG.getMemProt());
+      return static_cast<unsigned>(AG.getMemProt()) & static_cast<unsigned>(Prot::Exec);
+   }
+
+   template <typename Group>
+   static bool isWritable(const Group &AG) {
+      using Prot = decltype(AG.getMemProt());
+      return static_cast<unsigned>(AG.getMemProt()) & static_cast<unsigned>(Prot::Write);
+   }
+
+   /* LLVM 21 has only asynchronous versions of the upstream helpers. */
+   static llvm::Error
+   runDeallocActions(std::vector<llvm::orc::shared::WrapperFunctionCall> &DAs) {
+      llvm::Error Err = llvm::Error::success();
+      while (!DAs.empty()) {
+         Err = llvm::joinErrors(std::move(Err), DAs.back().runWithSPSRetErrorMerged());
+         DAs.pop_back();
+      }
+      return Err;
+   }
+
+   static llvm::Expected<std::vector<llvm::orc::shared::WrapperFunctionCall>>
+   runFinalizeActions(llvm::orc::shared::AllocActions &AAs) {
+      std::vector<llvm::orc::shared::WrapperFunctionCall> DAs;
+      for (auto &AA : AAs) {
+         if (AA.Finalize) {
+            if (llvm::Error Err = AA.Finalize.runWithSPSRetErrorMerged())
+               return llvm::joinErrors(std::move(Err), runDeallocActions(DAs));
+         }
+         if (AA.Dealloc)
+            DAs.push_back(std::move(AA.Dealloc));
+      }
+      AAs.clear();
+      return std::move(DAs);
+   }
+
+   static llvm::Error errnoError() {
+      return llvm::errorCodeToError(std::error_code(errno, std::generic_category()));
+   }
+
+   class InFlight : public InFlightAlloc {
+      llvm::jitlink::LinkGraph &G;
+      llvm::jitlink::BasicLayout BL;
+      void *Base;
+      size_t Size;
+      size_t PageSize;
+
+      /* Release the mapping if this object still owns it. */
+      llvm::Error unmap() {
+         if (!Size)
+            return llvm::Error::success();
+         int Ret = munmap(Base, Size);
+         Size = 0;
+         return Ret ? errnoError() : llvm::Error::success();
+      }
+
+   public:
+      LPJITWriteWindow Window;
+
+      InFlight(llvm::jitlink::LinkGraph &G, llvm::jitlink::BasicLayout BL,
+               void *Base, size_t Size, size_t PageSize)
+         : G(G), BL(std::move(BL)), Base(Base), Size(Size), PageSize(PageSize) {}
+
+      /* Clean up after a failed apply() or finalize(), which get no abandon(). */
+      ~InFlight() override {
+         Window.end();
+         llvm::consumeError(unmap());
+      }
+
+      llvm::Error apply() {
+         return BL.apply();
+      }
+
+      void finalize(OnFinalizedFunction OnFinalized) override {
+         Window.end();
+
+         for (auto &KV : BL.segments()) {
+            auto &Seg = KV.second;
+            size_t SegSize = llvm::alignTo(Seg.ContentSize + Seg.ZeroFillSize, PageSize);
+
+            if (isExec(KV.first)) {
+               llvm::sys::Memory::InvalidateInstructionCache(Seg.WorkingMem, SegSize);
+            } else if (!isWritable(KV.first) && SegSize &&
+                       mprotect(Seg.WorkingMem, SegSize, PROT_READ)) {
+               llvm::Error Err = errnoError();
+               OnFinalized(llvm::joinErrors(std::move(Err), unmap()));
+               return;
+            }
+         }
+
+         auto DeallocActions = runFinalizeActions(G.allocActions());
+         if (!DeallocActions) {
+            OnFinalized(llvm::joinErrors(DeallocActions.takeError(), unmap()));
+            return;
+         }
+
+         auto *M = new Mapping{Base, Size, std::move(*DeallocActions)};
+         Size = 0;
+         OnFinalized(FinalizedAlloc(llvm::orc::ExecutorAddr::fromPtr(M)));
+      }
+
+      void abandon(OnAbandonedFunction OnAbandoned) override {
+         Window.end();
+         OnAbandoned(unmap());
+      }
+   };
+
+   size_t PageSize = getpagesize();
+
+public:
+   using JITLinkMemoryManager::allocate;
+   using JITLinkMemoryManager::deallocate;
+
+   void allocate(const llvm::jitlink::JITLinkDylib *JD, llvm::jitlink::LinkGraph &G,
+                 OnAllocatedFunction OnAllocated) override {
+      llvm::jitlink::BasicLayout BL(G);
+
+      size_t Size = 0;
+      for (auto &KV : BL.segments()) {
+         auto &Seg = KV.second;
+         if (Seg.Alignment.value() > PageSize) {
+            OnAllocated(llvm::make_error<llvm::StringError>(
+               "segment alignment exceeds the page size", llvm::inconvertibleErrorCode()));
+            return;
+         }
+         Size += llvm::alignTo(Seg.ContentSize + Seg.ZeroFillSize, PageSize);
+      }
+
+      void *Base = NULL;
+      if (Size) {
+         Base = mmap(NULL, Size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+         if (Base == MAP_FAILED) {
+            OnAllocated(errnoError());
+            return;
+         }
+      }
+
+      char *Next = (char *)Base;
+      for (auto &KV : BL.segments()) {
+         auto &Seg = KV.second;
+         size_t SegSize = llvm::alignTo(Seg.ContentSize + Seg.ZeroFillSize, PageSize);
+
+         /* Ordinary pages stay writable when the thread leaves the write window. */
+         if (!isExec(KV.first) && SegSize &&
+             mmap(Next, SegSize, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED) {
+            llvm::Error Err = errnoError();
+            munmap(Base, Size);
+            OnAllocated(std::move(Err));
+            return;
+         }
+
+         Seg.WorkingMem = Next;
+         Seg.Addr = llvm::orc::ExecutorAddr::fromPtr(Next);
+         Next += SegSize;
+      }
+
+      auto Alloc = std::make_unique<InFlight>(G, std::move(BL), Base, Size, PageSize);
+      Alloc->Window.begin();
+      if (llvm::Error Err = Alloc->apply()) {
+         OnAllocated(std::move(Err));
+         return;
+      }
+      OnAllocated(std::move(Alloc));
+   }
+
+   void deallocate(std::vector<FinalizedAlloc> Allocs,
+                   OnDeallocatedFunction OnDeallocated) override {
+      llvm::Error Err = llvm::Error::success();
+      for (auto &Alloc : Allocs) {
+         auto *M = Alloc.release().toPtr<Mapping *>();
+         Err = llvm::joinErrors(std::move(Err), runDeallocActions(M->DeallocActions));
+         if (M->Size && munmap(M->Base, M->Size))
+            Err = llvm::joinErrors(std::move(Err), errnoError());
+         delete M;
+      }
+      OnDeallocated(std::move(Err));
+   }
+};
+
+} /* anonymous namespace */
+#endif
 
 namespace {
 
@@ -214,25 +422,16 @@ public:
          LLVMValueRef sym,
          void *addr,
          LLVMOrcJITDylibRef jd) {
-#if LLVM_VERSION_MAJOR >= 17
       using llvm::orc::ExecutorAddr;
       using llvm::orc::ExecutorSymbolDef;
       using llvm::JITSymbolFlags;
-#else
-      using llvm::JITEvaluatedSymbol;
-#endif
-      using llvm::orc::ExecutionSession;
       using llvm::orc::JITDylib;
       using llvm::orc::SymbolMap;
       JITDylib* JD = ::unwrap(jd);
-      auto& es = LPJit::get_instance()->lljit->getExecutionSession();
-      auto name = es.intern(llvm::unwrap(sym)->getName());
+      /* The object refers to the linker name, e.g. with a '_' prefix on MachO. */
+      auto name = LPJit::get_instance()->lljit->mangleAndIntern(llvm::unwrap(sym)->getName());
       SymbolMap map(1);
-#if LLVM_VERSION_MAJOR >= 17
       map[name] = ExecutorSymbolDef(ExecutorAddr::fromPtr(addr), JITSymbolFlags::Exported);
-#else
-      map[name] = JITEvaluatedSymbol::fromPointer(addr);
-#endif
       auto munit = llvm::orc::absoluteSymbols(map);
       llvm::cantFail(JD->define(std::move(munit)));
    }
@@ -253,11 +452,7 @@ public:
       sc.setObjectCache(objcache);
       auto func = ExitOnErr(jit->lljit->lookup(*JD, func_name));
       jit->lookup_mutex.unlock();
-#if LLVM_VERSION_MAJOR >= 15
       return func.toPtr<void *>();
-#else
-      return (void *)(func.getAddress());
-#endif
    }
 
    static void remove_jd(LLVMOrcJITDylibRef jd) {
@@ -363,6 +558,45 @@ LPJit::LPJit() :jit_dylib_count(0) {
                   ES, ExitOnErr(llvm::jitlink::InProcessMemoryManager::Create()));
             })
 #endif
+#elif LP_USE_MAP_JIT
+         /*
+          * The memory manager needs JITLink to finalize each graph on the
+          * thread that wrote it.  This LLJIT sets no compile threads,
+          * ExecutionSession, or ExecutorProcessControl, so ORC runs all tasks
+          * on the calling thread.  lookup_mutex serializes lookups.
+          */
+#if LLVM_VERSION_MAJOR >= 23
+         /* LLJIT builds the ObjectLinkingLayer and registers EH frames itself. */
+         .setMemoryManagerCreator(
+            [](ExecutionSession &) -> llvm::Expected<std::unique_ptr<llvm::jitlink::JITLinkMemoryManager>> {
+               assert(os_jit_allowed());
+               return std::make_unique<MapJITMemoryManager>();
+            })
+#else
+         .setObjectLinkingLayerCreator(
+#if LLVM_VERSION_MAJOR >= 21
+            [&](ExecutionSession &ES)
+#else
+            [&](ExecutionSession &ES, const llvm::Triple &)
+#endif
+               -> llvm::Expected<std::unique_ptr<ObjectLayer>> {
+               assert(os_jit_allowed());
+               auto OLL = std::make_unique<ObjectLinkingLayer>(ES, std::make_unique<MapJITMemoryManager>());
+#if LLVM_VERSION_MAJOR < 20
+               /* LLJIT adds this plugin only to a layer that it creates itself. */
+#if LLVM_VERSION_MAJOR >= 18
+               auto Registrar = llvm::orc::EPCEHFrameRegistrar::Create(ES);
+               if (!Registrar)
+                  return Registrar.takeError();
+               OLL->addPlugin(std::make_unique<EHFrameRegistrationPlugin>(ES, std::move(*Registrar)));
+#else
+               OLL->addPlugin(std::make_unique<EHFrameRegistrationPlugin>(
+                  ES, std::make_unique<llvm::jitlink::InProcessEHFrameRegistrar>()));
+#endif
+#endif
+               return std::move(OLL);
+            })
+#endif
 #else
 #if LLVM_USE_INTEL_JITEVENTS
          .RegisterJITEventListener(
@@ -371,7 +605,7 @@ LPJit::LPJit() :jit_dylib_count(0) {
 #endif
          .create());
 
-#if defined(USE_JITLINK) && LLVM_VERSION_MAJOR >= 18 && DETECT_OS_LINUX
+#if defined(USE_JITLINK) && DETECT_OS_LINUX
    if (gallivm_debug & GALLIVM_DEBUG_SYMBOLS) {
       ExecutionSession &ES = lljit->getExecutionSession();
       ObjectLinkingLayer &OL = dynamic_cast<ObjectLinkingLayer&>(lljit->getObjLinkingLayer());
@@ -409,35 +643,13 @@ llvm::orc::JITTargetMachineBuilder LPJit::create_jtdb() {
    using namespace llvm;
    using orc::JITTargetMachineBuilder;
 
-#if defined(_WIN32) && LLVM_VERSION_MAJOR < 15
-   /*
-    * JITLink works on Windows, but only through ELF object format.
-    *
-    * XXX: We could use `LLVM_HOST_TRIPLE "-elf"` but LLVM_HOST_TRIPLE has
-    * different strings for MinGW/MSVC, so better play it safe and be
-    * explicit.
-    */
-#  ifdef _WIN64
-   JITTargetMachineBuilder JTMB((Triple("x86_64-pc-win32-elf")));
-#  else
-   JITTargetMachineBuilder JTMB((Triple("i686-pc-win32-elf")));
-#  endif
-#else
    /*
     * llvm::sys::getProcessTriple() is bogus. It returns the host LLVM was
     * compiled on. Be careful when doing cross compilation
     */
    JITTargetMachineBuilder JTMB((Triple(sys::getProcessTriple())));
-#endif
 
    TargetOptions options;
-   /**
-    * LLVM 3.1+ haven't more "extern unsigned llvm::StackAlignmentOverride" and
-    * friends for configuring code generation options, like stack alignment.
-    */
-#if DETECT_ARCH_X86 == 1 && LLVM_VERSION_MAJOR < 13
-   options.StackAlignmentOverride = 4;
-#endif
 
 #if DETECT_ARCH_RISCV64 == 1
 #if defined(__riscv_float_abi_soft)
@@ -557,6 +769,12 @@ llvm::orc::JITTargetMachineBuilder LPJit::create_jtdb() {
       MCPU = "generic-rv32";
 
    JTMB.setCodeModel(CodeModel::Medium);
+   JTMB.setRelocationModel(Reloc::PIC_);
+#endif
+
+#if LP_USE_MAP_JIT
+   /* LLJIT sets these when it selects JITLink itself. */
+   JTMB.setCodeModel(CodeModel::Small);
    JTMB.setRelocationModel(Reloc::PIC_);
 #endif
 

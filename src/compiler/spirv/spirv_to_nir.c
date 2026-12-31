@@ -35,6 +35,7 @@
 static const struct spirv_capabilities implemented_capabilities = {
    .AbortKHR = true,
    .Addresses = true,
+   .AsmINTEL = true,
    .AtomicFloat16AddEXT = true,
    .AtomicFloat32AddEXT = true,
    .AtomicFloat64AddEXT = true,
@@ -45,6 +46,7 @@ static const struct spirv_capabilities implemented_capabilities = {
    .AtomicStorage = true,
    .BFloat16CooperativeMatrixKHR = true,
    .BFloat16DotProductKHR = true,
+   .BFloat16MulAddQCOM = true,
    .BFloat16TypeKHR = true,
    .BitInstructions = true,
    .ClipDistance = true,
@@ -85,6 +87,7 @@ static const struct spirv_capabilities implemented_capabilities = {
    .Float64 = true,
    .FloatControls2 = true,
    .FMAKHR = true,
+   .FPFastMathModeINTEL = true,
    .FragmentBarycentricKHR = true,
    .FragmentDensityEXT = true,
    .FragmentFullyCoveredEXT = true,
@@ -162,6 +165,7 @@ static const struct spirv_capabilities implemented_capabilities = {
    .SampleRateShading = true,
    .Shader = true,
    .ShaderClockKHR = true,
+   .ShaderEarlyAndLateFragmentTestsEXT = true,
    .ShaderEnqueueAMDX = true,
    .ShaderLayer = true,
    .ShaderNonUniformEXT = true,
@@ -2973,6 +2977,28 @@ get_image_type(struct vtn_builder *b, nir_alu_type type, unsigned operands)
    return type;
 }
 
+/* Does the driver want 16 bits of this float result, and the shader allow it? */
+static bool
+vtn_tex_is_relaxed(struct vtn_builder *b, nir_texop op, struct vtn_value *result,
+                   struct vtn_value *sampled)
+{
+   if (b->options->mediump_16bit_tex &&
+       vtn_has_decoration(b, result, SpvDecorationRelaxedPrecision))
+      return true;
+
+   switch (op) {
+   case nir_texop_tex:
+   case nir_texop_txb:
+   case nir_texop_txl:
+   case nir_texop_txd:
+      return b->options->mediump_16bit_tex_by_image &&
+             (sampled->relaxed_image ||
+              vtn_has_decoration(b, sampled, SpvDecorationRelaxedPrecision));
+   default:
+      return false;
+   }
+}
+
 static void
 vtn_handle_texture(struct vtn_builder *b, SpvOp opcode,
                    const uint32_t *w, unsigned count)
@@ -2993,6 +3019,9 @@ vtn_handle_texture(struct vtn_builder *b, SpvOp opcode,
          access |= ACCESS_NON_UNIFORM;
 
       vtn_push_sampled_image(b, w[2], si, access & ACCESS_NON_UNIFORM);
+      vtn_untyped_value(b, w[2])->relaxed_image =
+         vtn_has_decoration(b, vtn_untyped_value(b, w[3]),
+                            SpvDecorationRelaxedPrecision);
       return;
    } else if (opcode == SpvOpImage) {
       struct vtn_sampled_image si = vtn_get_sampled_image(b, w[3]);
@@ -3243,6 +3272,7 @@ vtn_handle_texture(struct vtn_builder *b, SpvOp opcode,
    case nir_texop_sparse_residency_intel:
    case nir_texop_sparse_residency_txf_intel:
    case nir_texop_txs_lod0_intel:
+   case nir_texop_count:
       vtn_fail("unexpected internal tex op");
       break;
    }
@@ -3634,6 +3664,14 @@ vtn_handle_texture(struct vtn_builder *b, SpvOp opcode,
    if (dest_bitsize != 32) {
       def = nir_type_convert(&b->nb, def, instr->dest_type, dest_type,
                              nir_rounding_mode_undef);
+   } else if (!is_sparse && dest_type == nir_type_float32 &&
+              vtn_tex_is_relaxed(b, texop, vtn_untyped_value(b, w[2]),
+                                 sampled_val)) {
+      /* Exact, or nir_opt_algebraic drops the pair again */
+      const unsigned fp_math_ctrl = b->nb.fp_math_ctrl;
+      b->nb.fp_math_ctrl |= nir_fp_exact;
+      def = nir_f2f32(&b->nb, nir_f2f16(&b->nb, def));
+      b->nb.fp_math_ctrl = fp_math_ctrl;
    }
 
    if (is_sparse) {
@@ -5436,6 +5474,10 @@ vtn_handle_execution_mode(struct vtn_builder *b, struct vtn_value *entry_point,
 
    case SpvExecutionModeStencilRefReplacingEXT:
       vtn_assert(b->shader->info.stage == MESA_SHADER_FRAGMENT);
+      if (b->shader->info.fs.stencil_front_layout == FRAG_STENCIL_LAYOUT_NONE)
+         b->shader->info.fs.stencil_front_layout = FRAG_STENCIL_LAYOUT_ANY;
+      if (b->shader->info.fs.stencil_back_layout == FRAG_STENCIL_LAYOUT_NONE)
+         b->shader->info.fs.stencil_back_layout = FRAG_STENCIL_LAYOUT_ANY;
       break;
 
    case SpvExecutionModeDerivativeGroupQuadsKHR:
@@ -5563,6 +5605,7 @@ vtn_handle_execution_mode(struct vtn_builder *b, struct vtn_value *entry_point,
       break;
 
    case SpvExecutionModeEarlyAndLateFragmentTestsAMD:
+   case SpvExecutionModeEarlyAndLateFragmentTestsEXT:
       vtn_assert(b->shader->info.stage == MESA_SHADER_FRAGMENT);
       b->shader->info.fs.early_and_late_fragment_tests = true;
       break;
@@ -5603,8 +5646,8 @@ vtn_handle_execution_mode(struct vtn_builder *b, struct vtn_value *entry_point,
       break;
 
    case SpvExecutionModeQuadDerivativesKHR:
-      vtn_assert(b->shader->info.stage == MESA_SHADER_FRAGMENT);
-      b->shader->info.fs.quad_derivatives = true;
+      if (b->shader->info.stage == MESA_SHADER_FRAGMENT)
+         b->shader->info.fs.quad_derivatives = true;
       break;
 
    case SpvExecutionModeCoalescingAMDX:
@@ -5831,6 +5874,11 @@ vtn_handle_variable_or_type_instruction(struct vtn_builder *b, SpvOp opcode,
        */
       return val->ext_handler == vtn_handle_non_semantic_instruction;
    }
+
+   case SpvOpAsmTargetINTEL:
+   case SpvOpAsmINTEL:
+      vtn_asm_handle_prepass_instruction(b, opcode, w, count);
+      break;
 
    default:
       return false; /* End of preamble */
@@ -6392,6 +6440,7 @@ vtn_handle_body_instruction(struct vtn_builder *b, SpvOp opcode,
       break;
 
    case SpvOpFunctionCall:
+   case SpvOpAsmCallINTEL:
       vtn_handle_function_call(b, opcode, w, count);
       break;
 
@@ -6621,6 +6670,7 @@ vtn_handle_body_instruction(struct vtn_builder *b, SpvOp opcode,
    case SpvOpFDot2MixAcc32VALVE:
    case SpvOpFDot2MixAcc16VALVE:
    case SpvOpFDot4MixAcc32VALVE:
+   case SpvOpBFloat16MulAddQCOM:
       vtn_handle_alu(b, opcode, w, count);
       break;
 

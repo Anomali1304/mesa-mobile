@@ -259,6 +259,21 @@ ac_emit_sdma_copy_linear(struct ac_cmdbuf *cs, enum sdma_version sdma_ip_version
    ac_cmdbuf_emit(dst_va >> 32);
    ac_cmdbuf_end();
 
+   if (sdma_ip_version == SDMA_6_0) {
+      /* SDMA 6.0 is affected by a hw bug which causes GPU hangs when the size
+       * per packet is large enough and the destination is GTT (GTT->VRAM or
+       * VRAM->VRAM are fine). Note that the exact threshold isn't
+       * deterministic (eg. 256MiB doesn't seem to hang, but 512 MiB has 50%
+       * chance to hang and 768MiB has 100%). PAL is affected by a similar
+       * issue, so it's very likely a firmware issue. Other SDMA generations
+       * don't seem affected.
+       *
+       * Although this isn't optimal, emitting a NOP packet between
+       * consecutive copies fixes the issue reliably.
+       */
+      ac_emit_sdma_nop(cs);
+   }
+
    return bytes_written;
 }
 
@@ -382,11 +397,13 @@ ac_sdma_get_tiled_info_dword(const struct radeon_info *info,
       const uint16_t epitch =
          tiled->is_stencil ? tiled->surf->u.gfx9.zs.stencil_epitch
                            : tiled->surf->u.gfx9.epitch;
+      const unsigned hw_swizzle_mode =
+         info->gfx_level >= GFX13 ? gfx13_hw_swizzle_mode[swizzle_mode] : swizzle_mode;
       const enum gfx9_resource_type dimension =
          ac_sdma_get_tiled_resource_dim_gfx9(info->sdma_ip_version, tiled);
 
       info_dword |= element_size;
-      info_dword |= swizzle_mode << 3;
+      info_dword |= hw_swizzle_mode << 3;
 
       if (info->sdma_ip_version >= SDMA_7_0) {
          return info_dword | (mip_max - 1) << 16 | mip_id << 24;

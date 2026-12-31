@@ -52,15 +52,27 @@ panvk_shader_res_table_count(struct panvk_shader_desc_state *shader_desc_state)
 #endif
 
 struct panvk_push_set {
-   struct panvk_cmd_pool_obj base;
-   struct panvk_descriptor_set set;
-   struct panvk_opaque_desc descs[MAX_PUSH_DESCS];
+   struct pan_ptr mem;
+   uint32_t slot;
+   bool consumed;
+};
+
+struct panvk_descriptor_table {
+   uint64_t dev_addr;
+   uint32_t desc_count;
+};
+
+enum panvk_descriptor_model {
+   PANVK_DESCRIPTOR_MODEL_SETS,
+   PANVK_DESCRIPTOR_MODEL_BUFFERS
 };
 
 struct panvk_descriptor_state {
    const struct panvk_descriptor_set *sets[MAX_SETS];
-   struct panvk_descriptor_set *push_sets[MAX_SETS];
-   BITSET_DECLARE(dirty_push_sets, MAX_SETS);
+   struct panvk_push_set push_set;
+   /* excludes driver sets */
+   struct panvk_descriptor_table user_descriptor_tables[MAX_SETS];
+   enum panvk_descriptor_model active_model;
 
    uint32_t dyn_buf_offsets[MAX_SETS][MAX_DYNAMIC_BUFFERS];
    uint32_t dyn_ssbos[MAX_SETS];
@@ -91,9 +103,5 @@ VkResult panvk_per_arch(cmd_prepare_shader_res_table)(
    const struct panvk_shader_desc_info *desc_info,
    struct panvk_shader_desc_state *shader_desc_state, uint32_t repeat_count);
 #endif
-
-VkResult panvk_per_arch(cmd_prepare_push_descs)(
-   struct panvk_cmd_buffer *cmdbuf, struct panvk_descriptor_state *desc_state,
-   uint32_t used_set_mask);
 
 #endif

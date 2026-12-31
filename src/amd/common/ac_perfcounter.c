@@ -328,7 +328,10 @@ static unsigned cik_SQ_select0[] = {
 static struct ac_pc_block_base cik_SQ = {
    .gpu_block = SQ,
    .name = "SQ",
-   .num_counters = 16,
+   /* Only 8 of the 16 SQ counter modules exist on GFX7-9
+    * (see PAL gfx6PerfCtrInfo/gfx9PerfCtrInfo).
+    */
+   .num_counters = 8,
    .flags = AC_PC_BLOCK_SE | AC_PC_BLOCK_SHADER,
 
    .select0 = cik_SQ_select0,
@@ -791,6 +794,9 @@ bool ac_init_perfcounters(const struct radeon_info *info,
          case TCP:
             block->num_scoped_instances = MAX2(1, info->max_good_cu_per_sa);
             break;
+         case SQ_WGP:
+            block->num_scoped_instances = MAX2(1, info->max_good_cu_per_sa / 2);
+            break;
          case DMA:
             block->num_scoped_instances = MIN2(2, info->ip[AMD_IP_SDMA].num_queues);
             break;
@@ -908,14 +914,50 @@ ac_pc_emit_shaders(enum amd_gfx_level gfx_level, struct ac_cmdbuf *cs, unsigned 
    ac_cmdbuf_end();
 }
 
-void ac_pc_emit_instance(struct ac_cmdbuf *cs, int se, int instance)
+/* Return the GRBM_GFX_INDEX.INSTANCE_INDEX value of a local instance (in the
+ * range [0, num_scoped_instances)) of a block.
+ */
+unsigned
+ac_pc_get_instance_index(const struct radeon_info *info,
+                         const struct ac_pc_block *block,
+                         unsigned instance)
 {
-   unsigned value = S_030800_SH_BROADCAST_WRITES(1);
+   if (info->gfx_level < GFX11)
+      return instance;
+
+   /* The instances of the blocks that live in a WGP are addressed by WGP:
+    * bits [4:2] select the WGP within the shader array, and for TA, TD and
+    * TCP bits [1:0] select the CU within the WGP. Reading SQ_WGP through any
+    * of its four low-bit values returns the same counters. This was measured
+    * on GFX11.5, and issue 16710 shows the same SQ_WGP encoding on GFX11.
+    * GFX12 has the same WGP layout but is untested.
+    */
+   switch (block->b->b->gpu_block) {
+   case TA:
+   case TD:
+   case TCP:
+      return ((instance / 2) << 2) | (instance % 2);
+   case SQ_WGP:
+      return instance << 2;
+   default:
+      return instance;
+   }
+}
+
+void ac_pc_emit_instance(struct ac_cmdbuf *cs, int se, int sa, int instance)
+{
+   unsigned value = 0;
 
    if (se >= 0) {
       value |= S_030800_SE_INDEX(se);
    } else {
       value |= S_030800_SE_BROADCAST_WRITES(1);
+   }
+
+   if (sa >= 0) {
+      value |= S_030800_SH_INDEX(sa);
+   } else {
+      value |= S_030800_SH_BROADCAST_WRITES(1);
    }
 
    if (instance >= 0) {

@@ -74,8 +74,11 @@ init_program(Program* program, Stage stage, const struct aco_shader_info* info,
    program->lane_mask = program->wave_size == 32 ? s1 : s2;
    program->preserve_s2 = info->vs.preserve_s2;
 
-   /* GFX6: There is 64KB LDS per CU, but a single workgroup can only use 32KB. */
-   program->dev.lds_limit = program->gfx_level >= GFX7 ? 65536 : 32768;
+   program->dev.lds_limit = ac_get_max_lds_size_per_wg(
+      program->gfx_level,
+      stage.hw == AC_HW_COMPUTE_SHADER ? MESA_SHADER_COMPUTE
+                                       : MESA_SHADER_VERTEX /* anything non-compute */,
+      options->wgp_mode);
    program->dev.has_16bank_lds = options->compiler_info->has_lds_bank_count_16;
 
    program->dev.max_waves_per_simd = options->compiler_info->max_waves_per_simd;
@@ -1911,10 +1914,10 @@ create_instruction(aco_opcode opcode, Format format, uint32_t num_operands,
    inst->opcode = opcode;
    inst->format = format;
 
-   uint16_t operands_offset = size - offsetof(Instruction, operands);
-   inst->operands = aco::span<Operand>(operands_offset, num_operands);
-   uint16_t definitions_offset = (char*)inst->operands.end() - (char*)&inst->definitions;
-   inst->definitions = aco::span<Definition>(definitions_offset, num_definitions);
+   Operand* operands = (Operand*)((uint8_t*)data + size);
+   new (&inst->operands) decltype(inst->operands)(operands, num_operands);
+   Definition* definitions = (Definition*)inst->operands.end();
+   new (&inst->definitions) decltype(inst->definitions)(definitions, num_definitions);
 
    return inst;
 }

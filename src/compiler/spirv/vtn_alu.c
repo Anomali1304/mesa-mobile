@@ -51,6 +51,15 @@ matrix_multiply(struct vtn_builder *b,
    struct vtn_ssa_value *src0_transpose = wrap_matrix(b, _src0->transposed);
    struct vtn_ssa_value *src1_transpose = wrap_matrix(b, _src1->transposed);
 
+   const bool transpose_result = src0_transpose && src1_transpose;
+   if (transpose_result) {
+      /* transpose(A) * transpose(B) = transpose(B * A) */
+      src1 = src0_transpose;
+      src0 = src1_transpose;
+      src0_transpose = NULL;
+      src1_transpose = NULL;
+   }
+
    unsigned src0_rows = glsl_get_vector_elements(src0->type);
    unsigned src0_columns = glsl_get_matrix_columns(src0->type);
    unsigned src1_columns = glsl_get_matrix_columns(src1->type);
@@ -65,16 +74,6 @@ matrix_multiply(struct vtn_builder *b,
    struct vtn_ssa_value *dest = vtn_create_ssa_value(b, dest_type);
 
    dest = wrap_matrix(b, dest);
-
-   bool transpose_result = false;
-   if (src0_transpose && src1_transpose) {
-      /* transpose(A) * transpose(B) = transpose(B * A) */
-      src1 = src0_transpose;
-      src0 = src1_transpose;
-      src0_transpose = NULL;
-      src1_transpose = NULL;
-      transpose_result = true;
-   }
 
    for (unsigned i = 0; i < src1_columns; i++) {
       /* dest[i] = sum(src0[j] * src1[i][j] for all j) */
@@ -343,6 +342,8 @@ vtn_nir_alu_op_for_spirv_opcode(struct vtn_builder *b,
    case SpvOpUSubSatINTEL:          return nir_op_usub_sat;
    case SpvOpIMul32x16INTEL:        return nir_op_imul_32x16;
    case SpvOpUMul32x16INTEL:        return nir_op_umul_32x16;
+
+   case SpvOpBFloat16MulAddQCOM:    return nir_op_bffmad_mixed_ir3;
 
    /* The ordered / unordered operators need special implementation besides
     * the logical operator to use since they also need to check if operands are

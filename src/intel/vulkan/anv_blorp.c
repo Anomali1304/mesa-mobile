@@ -122,7 +122,8 @@ blorp_get_surface_address(struct blorp_batch *blorp_batch,
       .bo = address.buffer,
       .offset = address.offset,
    };
-   return anv_address_physical(anv_addr);
+   const struct anv_cmd_buffer *cmd_buffer = blorp_batch->driver_batch;
+   return anv_address_physical(cmd_buffer->device->info, anv_addr);
 }
 
 void
@@ -135,6 +136,7 @@ anv_device_init_blorp(struct anv_device *device)
       .use_cached_dynamic_states = true,
       .enable_tbimr = device->physical->drirc.debug.tbimr,
       .use_efficient_64bit = device->physical->uses_efficient_64bit,
+      .use_padded_surfaces = !device->physical->has_scratch_page,
    };
 
    blorp_init_brw(&device->blorp.context, device, &device->isl_dev,
@@ -450,6 +452,14 @@ copy_image(struct anv_cmd_buffer *cmd_buffer,
       vk_image_sanitize_offset(&dst_image->vk, region->dstOffset);
    VkExtent3D extent =
       vk_image_sanitize_extent(&src_image->vk, region->extent);
+
+   struct anv_device *device = cmd_buffer->device;
+   if (device->physical->drirc.debug.scale_uncompressed_to_bc_copy_offset &&
+       !vk_format_is_block_compressed(src_image->vk.format) &&
+       vk_format_is_block_compressed(dst_image->vk.format)) {
+      dstOffset.x *= vk_format_get_blockwidth(dst_image->vk.format);
+      dstOffset.y *= vk_format_get_blockheight(dst_image->vk.format);
+   }
 
    const uint32_t dst_level = region->dstSubresource.mipLevel;
    unsigned dst_base_layer, layer_count;
@@ -1477,7 +1487,8 @@ anv_cmd_fill_buffer_addr(VkCommandBuffer commandBuffer,
 {
    ANV_FROM_HANDLE(anv_cmd_buffer, cmd_buffer, commandBuffer);
 
-   anv_cmd_buffer_fill_area(cmd_buffer, anv_address_from_u64(dstAddr),
+   anv_cmd_buffer_fill_area(cmd_buffer,
+                            anv_address_from_u64(cmd_buffer->device->info, dstAddr),
                             fillSize, data);
 
    anv_add_buffer_write_pending_bits(cmd_buffer, "after fill buffer");
@@ -1867,6 +1878,7 @@ binding_table_for_surface_state(struct anv_cmd_buffer *cmd_buffer,
 {
    if (cmd_buffer->device->physical->uses_efficient_64bit) {
       *bt_offset = anv_address_physical(
+         cmd_buffer->device->info,
          anv_state_pool_state_address(
             &cmd_buffer->device->internal_surface_state_pool,
             surface_state));

@@ -161,8 +161,10 @@ enum {
    GL2C_PERF_SEL_EA_RDREQ_128B_GFX103 = CTR(GL2C, 0x66),
 
    GL2C_PERF_SEL_MISS_GFX12 = CTR(GL2C, 0x2a),
-   GL2C_PERF_SEL_MC_WRREQ_GFX12 = CTR(GL2C, 0x6c),
+   GL2C_PERF_SEL_EA_WRREQ_32B_GFX12 = CTR(GL2C, 0x71),
    GL2C_PERF_SEL_EA_WRREQ_64B_GFX12 = CTR(GL2C, 0x72),
+   GL2C_PERF_SEL_EA_WRREQ_128B_GFX12 = CTR(GL2C, 0x73),
+   GL2C_PERF_SEL_EA_WRREQ_256B_GFX12 = CTR(GL2C, 0x74),
    GL2C_PERF_SEL_EA_RDREQ_32B_GFX12 = CTR(GL2C, 0x92),
    GL2C_PERF_SEL_EA_RDREQ_64B_GFX12 = CTR(GL2C, 0x93),
    GL2C_PERF_SEL_EA_RDREQ_128B_GFX12 = CTR(GL2C, 0x94),
@@ -212,7 +214,6 @@ enum {
 };
 
 #define CTR_NUM_SIMD CONSTANT(pdev->info.compiler_info.num_simd_per_compute_unit * pdev->info.num_cu)
-#define CTR_NUM_CUS  CONSTANT(pdev->info.num_cu)
 
 static void
 radv_query_perfcounter_descs(struct radv_physical_device *pdev, uint32_t *count, struct radv_perfcounter_desc *descs)
@@ -244,7 +245,7 @@ radv_query_perfcounter_descs(struct radv_physical_device *pdev, uint32_t *count,
              CPF_PERF_SEL_CPF_STAT_BUSY_GFX10, CTR_NUM_SIMD);
       ADD_PC(RADV_PC_OP_RATIO_DIVSCALE, PERCENTAGE, "SALU Busy", "Shader Utilization",
              "Percentage of time the SALU units are busy", SHADER_SALU_BUSY, SQ_PERF_SEL_INSTS_SALU_GFX12,
-             CPF_PERF_SEL_CPF_STAT_BUSY_GFX10, CTR_NUM_CUS);
+             CPF_PERF_SEL_CPF_STAT_BUSY_GFX10, CTR_NUM_SIMD);
    } else if (pdev->info.gfx_level >= GFX11) {
       ADD_PC(RADV_PC_OP_SUM, GENERIC, "Waves", "Shaders", "Number of waves executed", SHADER_WAVES,
              SQ_PERF_SEL_WAVES_GFX11);
@@ -269,7 +270,7 @@ radv_query_perfcounter_descs(struct radv_physical_device *pdev, uint32_t *count,
              CPF_PERF_SEL_CPF_STAT_BUSY_GFX10, CTR_NUM_SIMD);
       ADD_PC(RADV_PC_OP_RATIO_DIVSCALE, PERCENTAGE, "SALU Busy", "Shader Utilization",
              "Percentage of time the SALU units are busy", SHADER_SALU_BUSY, SQ_PERF_SEL_INSTS_SALU_GFX11,
-             CPF_PERF_SEL_CPF_STAT_BUSY_GFX10, CTR_NUM_CUS);
+             CPF_PERF_SEL_CPF_STAT_BUSY_GFX10, CTR_NUM_SIMD);
    } else {
       ADD_PC(RADV_PC_OP_SUM, GENERIC, "Waves", "Shaders", "Number of waves executed", SHADER_WAVES, SQ_PERF_SEL_WAVES);
       ADD_PC(RADV_PC_OP_SUM, GENERIC, "Instructions", "Shaders", "Number of Instructions executed", SHADER_INSTRUCTIONS,
@@ -295,7 +296,7 @@ radv_query_perfcounter_descs(struct radv_physical_device *pdev, uint32_t *count,
              CPF_PERF_SEL_CPF_STAT_BUSY_GFX10, CTR_NUM_SIMD);
       ADD_PC(RADV_PC_OP_RATIO_DIVSCALE, PERCENTAGE, "SALU Busy", "Shader Utilization",
              "Percentage of time the SALU units are busy", SHADER_SALU_BUSY, SQ_PERF_SEL_INSTS_SALU_GFX10,
-             CPF_PERF_SEL_CPF_STAT_BUSY_GFX10, CTR_NUM_CUS);
+             CPF_PERF_SEL_CPF_STAT_BUSY_GFX10, CTR_NUM_SIMD);
    }
 
    if (pdev->info.gfx_level >= GFX12) {
@@ -304,46 +305,52 @@ radv_query_perfcounter_descs(struct radv_physical_device *pdev, uint32_t *count,
              CONSTANT(64), GL2C_PERF_SEL_EA_RDREQ_128B_GFX12, CONSTANT(128), GL2C_PERF_SEL_EA_RDREQ_256B_GFX12,
              CONSTANT(256));
       ADD_PC(RADV_PC_OP_SUM_WEIGHTED_4, BYTES, "VRAM write size", "Memory", "Number of bytes written to VRAM",
-             VRAM_WRITE_SIZE, GL2C_PERF_SEL_MC_WRREQ_GFX12, CONSTANT(32), GL2C_PERF_SEL_EA_WRREQ_64B_GFX12,
-             CONSTANT(64), CONSTANT(0), CONSTANT(0), CONSTANT(0), CONSTANT(0));
+             VRAM_WRITE_SIZE, GL2C_PERF_SEL_EA_WRREQ_32B_GFX12, CONSTANT(32), GL2C_PERF_SEL_EA_WRREQ_64B_GFX12,
+             CONSTANT(64), GL2C_PERF_SEL_EA_WRREQ_128B_GFX12, CONSTANT(128), GL2C_PERF_SEL_EA_WRREQ_256B_GFX12,
+             CONSTANT(256));
    } else if (pdev->info.gfx_level >= GFX10_3) {
       ADD_PC(RADV_PC_OP_SUM_WEIGHTED_4, BYTES, "VRAM read size", "Memory", "Number of bytes read from VRAM",
              VRAM_READ_SIZE, GL2C_PERF_SEL_EA_RDREQ_32B_GFX103, CONSTANT(32), GL2C_PERF_SEL_EA_RDREQ_64B_GFX103,
              CONSTANT(64), GL2C_PERF_SEL_EA_RDREQ_96B_GFX103, CONSTANT(96), GL2C_PERF_SEL_EA_RDREQ_128B_GFX103,
              CONSTANT(128));
+      /* MC_WRREQ counts every write request, including the 64-byte ones that
+       * EA_WRREQ_64B also counts, so a 64-byte write only adds 32 bytes on top
+       * of MC_WRREQ * 32.
+       */
       ADD_PC(RADV_PC_OP_SUM_WEIGHTED_4, BYTES, "VRAM write size", "Memory", "Number of bytes written to VRAM",
              VRAM_WRITE_SIZE, GL2C_PERF_SEL_MC_WRREQ_GFX103, CONSTANT(32), GL2C_PERF_SEL_EA_WRREQ_64B_GFX103,
-             CONSTANT(64), CONSTANT(0), CONSTANT(0), CONSTANT(0), CONSTANT(0));
+             CONSTANT(32), CONSTANT(0), CONSTANT(0), CONSTANT(0), CONSTANT(0));
    } else {
       ADD_PC(RADV_PC_OP_SUM_WEIGHTED_4, BYTES, "VRAM read size", "Memory", "Number of bytes read from VRAM",
              VRAM_READ_SIZE, GL2C_PERF_SEL_EA_RDREQ_32B_GFX101, CONSTANT(32), GL2C_PERF_SEL_EA_RDREQ_64B_GFX101,
              CONSTANT(64), GL2C_PERF_SEL_EA_RDREQ_96B_GFX101, CONSTANT(96), GL2C_PERF_SEL_EA_RDREQ_128B_GFX101,
              CONSTANT(128));
+      /* See the GFX10.3 case for why EA_WRREQ_64B is weighted by 32. */
       ADD_PC(RADV_PC_OP_SUM_WEIGHTED_4, BYTES, "VRAM write size", "Memory", "Number of bytes written to VRAM",
              VRAM_WRITE_SIZE, GL2C_PERF_SEL_MC_WRREQ_GFX101, CONSTANT(32), GL2C_PERF_SEL_EA_WRREQ_64B_GFX101,
              CONSTANT(32), CONSTANT(0), CONSTANT(0), CONSTANT(0), CONSTANT(0));
    }
 
    if (pdev->info.gfx_level >= GFX11) {
-      ADD_PC(RADV_PC_OP_REVERSE_RATIO, BYTES, "L0 cache hit ratio", "Memory", "Hit ratio of L0 cache",
+      ADD_PC(RADV_PC_OP_REVERSE_RATIO, PERCENTAGE, "L0 cache hit ratio", "Memory", "Hit ratio of L0 cache",
              L0_CACHE_HIT_RATIO, TCP_PERF_SEL_REQ_MISS_GFX11, TCP_PERF_SEL_REQ_GFX10);
    } else {
-      ADD_PC(RADV_PC_OP_REVERSE_RATIO, BYTES, "L0 cache hit ratio", "Memory", "Hit ratio of L0 cache",
+      ADD_PC(RADV_PC_OP_REVERSE_RATIO, PERCENTAGE, "L0 cache hit ratio", "Memory", "Hit ratio of L0 cache",
              L0_CACHE_HIT_RATIO, TCP_PERF_SEL_REQ_MISS_GFX10, TCP_PERF_SEL_REQ_GFX10);
    }
 
    if (pdev->info.gfx_level < GFX12)
-      ADD_PC(RADV_PC_OP_REVERSE_RATIO, BYTES, "L1 cache hit ratio", "Memory", "Hit ratio of L1 cache",
+      ADD_PC(RADV_PC_OP_REVERSE_RATIO, PERCENTAGE, "L1 cache hit ratio", "Memory", "Hit ratio of L1 cache",
              L1_CACHE_HIT_RATIO, GL1C_PERF_SEL_REQ_MISS, GL1C_PERF_SEL_REQ);
 
    if (pdev->info.gfx_level >= GFX12) {
-      ADD_PC(RADV_PC_OP_REVERSE_RATIO, BYTES, "L2 cache hit ratio", "Memory", "Hit ratio of L2 cache",
+      ADD_PC(RADV_PC_OP_REVERSE_RATIO, PERCENTAGE, "L2 cache hit ratio", "Memory", "Hit ratio of L2 cache",
              L2_CACHE_HIT_RATIO, GL2C_PERF_SEL_MISS_GFX12, GL2C_PERF_SEL_REQ);
    } else if (pdev->info.gfx_level >= GFX10_3) {
-      ADD_PC(RADV_PC_OP_REVERSE_RATIO, BYTES, "L2 cache hit ratio", "Memory", "Hit ratio of L2 cache",
+      ADD_PC(RADV_PC_OP_REVERSE_RATIO, PERCENTAGE, "L2 cache hit ratio", "Memory", "Hit ratio of L2 cache",
              L2_CACHE_HIT_RATIO, GL2C_PERF_SEL_MISS_GFX103, GL2C_PERF_SEL_REQ);
    } else {
-      ADD_PC(RADV_PC_OP_REVERSE_RATIO, BYTES, "L2 cache hit ratio", "Memory", "Hit ratio of L2 cache",
+      ADD_PC(RADV_PC_OP_REVERSE_RATIO, PERCENTAGE, "L2 cache hit ratio", "Memory", "Hit ratio of L2 cache",
              L2_CACHE_HIT_RATIO, GL2C_PERF_SEL_MISS_GFX101, GL2C_PERF_SEL_REQ);
    }
 }
@@ -416,7 +423,14 @@ radv_get_counter_registers(const struct radv_physical_device *pdev, uint32_t num
 static unsigned
 radv_pc_get_num_scoped_instances(const struct radv_physical_device *pdev, struct ac_pc_block *ac_block)
 {
-   return ac_block->num_scoped_instances * ((ac_block->b->b->flags & AC_PC_BLOCK_SE) ? pdev->info.max_se : 1);
+   unsigned num_instances = ac_block->num_scoped_instances;
+
+   if (ac_block->b->b->flags & AC_PC_BLOCK_SE)
+      num_instances *= pdev->info.max_se;
+   if (ac_block->b->b->distribution == AC_PC_PER_SHADER_ARRAY)
+      num_instances *= pdev->info.max_sa_per_se;
+
+   return num_instances;
 }
 
 static unsigned
@@ -521,19 +535,21 @@ radv_pc_emit_block_instance_read(struct radv_cmd_buffer *cmd_buffer, struct ac_p
    const struct radv_physical_device *pdev = radv_device_physical(device);
    struct ac_pc_block_base *regs = block->b->b;
    struct radv_cmd_stream *cs = cmd_buffer->cs;
-   unsigned reg = regs->counter0_lo;
-   unsigned reg_delta = 8;
 
    assert(regs->select0);
    for (unsigned idx = 0; idx < count; ++idx) {
-      if (regs->counters)
-         reg = regs->counters[idx];
+      unsigned lo = regs->counters ? regs->counters[idx] : regs->counter0_lo + idx * 8;
 
-      ac_emit_cp_copy_data(cs->b, COPY_DATA_PERF, COPY_DATA_TC_L2, reg >> 2, va,
-                           AC_CP_COPY_DATA_WR_CONFIRM | AC_CP_COPY_DATA_COUNT_SEL, false);
+      if (regs->counters_hi) {
+         ac_emit_cp_copy_data(cs->b, COPY_DATA_PERF, COPY_DATA_TC_L2, lo >> 2, va, AC_CP_COPY_DATA_WR_CONFIRM, false);
+         ac_emit_cp_copy_data(cs->b, COPY_DATA_PERF, COPY_DATA_TC_L2, regs->counters_hi[idx] >> 2, va + 4,
+                              AC_CP_COPY_DATA_WR_CONFIRM, false);
+      } else {
+         ac_emit_cp_copy_data(cs->b, COPY_DATA_PERF, COPY_DATA_TC_L2, lo >> 2, va,
+                              AC_CP_COPY_DATA_WR_CONFIRM | AC_CP_COPY_DATA_COUNT_SEL, false);
+      }
 
       va += sizeof(uint64_t) * 2 * radv_pc_get_num_scoped_instances(pdev, block);
-      reg += reg_delta;
    }
 }
 
@@ -542,15 +558,24 @@ radv_pc_sample_block(struct radv_cmd_buffer *cmd_buffer, struct ac_pc_block *blo
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
-   unsigned se_end = 1;
+   const bool per_sa = block->b->b->distribution == AC_PC_PER_SHADER_ARRAY;
+   unsigned se_end = 1, sa_end = 1;
    if (block->b->b->flags & AC_PC_BLOCK_SE)
       se_end = pdev->info.max_se;
+   if (per_sa)
+      sa_end = pdev->info.max_sa_per_se;
 
    for (unsigned se = 0; se < se_end; ++se) {
-      for (unsigned instance = 0; instance < block->num_scoped_instances; ++instance) {
-         ac_pc_emit_instance(cmd_buffer->cs->b, se, instance);
-         radv_pc_emit_block_instance_read(cmd_buffer, block, count, va);
-         va += sizeof(uint64_t) * 2;
+      if ((block->b->b->flags & AC_PC_BLOCK_SE) && ac_se_is_disabled(&pdev->info, se))
+         continue;
+
+      for (unsigned sa = 0; sa < sa_end; ++sa) {
+         for (unsigned instance = 0; instance < block->num_scoped_instances; ++instance) {
+            ac_pc_emit_instance(cmd_buffer->cs->b, se, per_sa ? (int)sa : -1,
+                                ac_pc_get_instance_index(&pdev->info, block, instance));
+            radv_pc_emit_block_instance_read(cmd_buffer, block, count, va);
+            va += sizeof(uint64_t) * 2;
+         }
       }
    }
 }
@@ -588,7 +613,7 @@ radv_gfx12_emit_sq_sync_wa(struct radv_cmd_buffer *cmd_buffer, bool disable)
       return;
 
    for (unsigned se = 0; se < pdev->info.max_se; se++) {
-      ac_pc_emit_instance(cs->b, se, -1);
+      ac_pc_emit_instance(cs->b, se, -1, -1);
 
       radeon_begin(cs);
       radeon_set_uconfig_reg(R_036760_SQG_PERFCOUNTER_CTRL, value);
@@ -604,7 +629,7 @@ radv_gfx12_emit_sq_sync_wa(struct radv_cmd_buffer *cmd_buffer, bool disable)
       radeon_end();
    }
 
-   ac_pc_emit_instance(cs->b, -1, -1);
+   ac_pc_emit_instance(cs->b, -1, -1, -1);
 }
 
 static void
@@ -616,7 +641,7 @@ radv_pc_stop_and_sample(struct radv_cmd_buffer *cmd_buffer, struct radv_pc_query
 
    ac_pc_emit_sample(cs->b);
    radv_pc_wait_idle(cmd_buffer);
-   ac_pc_emit_instance(cs->b, -1, -1);
+   ac_pc_emit_instance(cs->b, -1, -1, -1);
    radv_emit_windowed_counters(device, cs, false);
    radv_perfcounter_emit_stop(cs);
 
@@ -633,7 +658,7 @@ radv_pc_stop_and_sample(struct radv_cmd_buffer *cmd_buffer, struct radv_pc_query
       for (unsigned i = 0; i < pool->num_pc_regs;) {
          enum ac_pc_gpu_block block = G_REG_BLOCK(pool->pc_regs[i]);
          struct ac_pc_block *ac_block = ac_pc_get_block(&pdev->ac_perfcounters, block);
-         unsigned offset = ac_block->num_scoped_instances * pass;
+         unsigned offset = ac_block->b->b->num_counters * pass;
          unsigned num_scoped_instances = radv_pc_get_num_scoped_instances(pdev, ac_block);
 
          unsigned cnt = 1;
@@ -643,7 +668,7 @@ radv_pc_stop_and_sample(struct radv_cmd_buffer *cmd_buffer, struct radv_pc_query
          if (offset < cnt) {
             unsigned pass_reg_cnt = MIN2(cnt - offset, ac_block->b->b->num_counters);
             radv_pc_sample_block(cmd_buffer, ac_block, pass_reg_cnt,
-                                 reg_va + offset * num_scoped_instances * sizeof(uint64_t));
+                                 reg_va + offset * num_scoped_instances * sizeof(uint64_t) * 2);
          }
 
          i += cnt;
@@ -659,7 +684,7 @@ radv_pc_stop_and_sample(struct radv_cmd_buffer *cmd_buffer, struct radv_pc_query
       *skip_dwords = cs->b->buf + cs->b->cdw - skip_dwords - 1;
    }
 
-   ac_pc_emit_instance(cs->b, -1, -1);
+   ac_pc_emit_instance(cs->b, -1, -1, -1);
 }
 
 void
@@ -700,7 +725,7 @@ radv_pc_begin_query(struct radv_cmd_buffer *cmd_buffer, struct radv_pc_query_poo
       for (unsigned i = 0; i < pool->num_pc_regs;) {
          enum ac_pc_gpu_block block = G_REG_BLOCK(pool->pc_regs[i]);
          struct ac_pc_block *ac_block = ac_pc_get_block(&pdev->ac_perfcounters, block);
-         unsigned offset = ac_block->num_scoped_instances * pass;
+         unsigned offset = ac_block->b->b->num_counters * pass;
 
          unsigned cnt = 1;
          while (cnt < pool->num_pc_regs - i && block == G_REG_BLOCK(pool->pc_regs[i + cnt]))
@@ -718,7 +743,7 @@ radv_pc_begin_query(struct radv_cmd_buffer *cmd_buffer, struct radv_pc_query_poo
       *skip_dwords = cs->b->buf + cs->b->cdw - skip_dwords - 1;
    }
 
-   ac_pc_emit_instance(cs->b, -1, -1);
+   ac_pc_emit_instance(cs->b, -1, -1, -1);
 
    /* The following sequence actually starts the perfcounters. */
 

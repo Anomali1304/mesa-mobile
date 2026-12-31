@@ -621,7 +621,8 @@ vk_common_CreateRenderPass2(VkDevice _device,
                                                subpass->depth_stencil_resolve_attachment,
                                                pCreateInfo);
          }
-         if (subpass->depth_stencil_resolve_attachment || mrtss) {
+         if (subpass->depth_stencil_resolve_attachment ||
+             (mrtss && subpass->depth_stencil_attachment)) {
             /* From the Vulkan 1.3.204 spec:
              *
              *    VUID-VkSubpassDescriptionDepthStencilResolve-pDepthStencilResolveAttachment-03178
@@ -1492,6 +1493,18 @@ transition_image_range(const struct vk_image_view *image_view,
                        uint32_t max_barrier_count,
                        VkImageMemoryBarrier2 *barriers)
 {
+   /* Combine depth and stencil transitions that are equivalent. Combined Z+S
+    * transitions are faster on some drivers.
+    */
+   if (new_layout != old_layout &&
+       range.aspectMask == (VK_IMAGE_ASPECT_DEPTH_BIT |
+                            VK_IMAGE_ASPECT_STENCIL_BIT) &&
+       vk_depth_and_stencil_layouts_equal(old_layout, old_stencil_layout) &&
+       vk_depth_and_stencil_layouts_equal(new_layout, new_stencil_layout)) {
+      old_layout = old_stencil_layout = vk_depth_to_depth_stencil_layout(old_layout);
+      new_layout = new_stencil_layout = vk_depth_to_depth_stencil_layout(new_layout);
+   }
+
    VkImageAspectFlags aspects_left = range.aspectMask;
    while (aspects_left) {
       range.aspectMask = aspects_left;
@@ -2799,7 +2812,8 @@ vk_common_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
              (att_state->image_view->image->create_flags &
               VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT)) {
             for (uint32_t v = 0; v < MESA_VK_MAX_MULTIVIEW_VIEW_COUNT; v++)
-               att_state->views[v].sample_locations = &att_sl->sampleLocationsInfo;
+               att_state->views[v].sample_locations =
+                  &cmd_buffer->pass_sample_locations->pAttachmentInitialSampleLocations[i].sampleLocationsInfo;
          }
       }
    }

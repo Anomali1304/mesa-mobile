@@ -45,7 +45,7 @@
 #include "util/u_memory.h"
 #include "util/u_surface.h"
 
-#include "layout/eil_format.h"
+#include "layout/eil.h"
 #include "hw/state.xml.h"
 #include "hw/state_3d.xml.h"
 
@@ -206,7 +206,7 @@ etna_submit_rs_state(struct etna_context *ctx,
 {
    struct etna_screen *screen = etna_screen(ctx->base.screen);
    struct etna_cmd_stream *stream = ctx->stream;
-   struct etna_coalesce coalesce;
+   struct etna_cs_coalesce coalesce;
 
    if (cs->RS_KICKER_INPLACE && !cs->source_ts_valid)
       /* Inplace resolve is no-op if TS is not configured */
@@ -224,7 +224,7 @@ etna_submit_rs_state(struct etna_context *ctx,
       etna_coalesce_end(stream, &coalesce);
    } else if (screen->specs.pixel_pipes > 1 ||
               VIV_FEATURE(screen, ETNA_FEATURE_RS_NEW_BASEADDR)) {
-      etna_cmd_stream_reserve(stream, 34); /* worst case - both pipes multi=1 */
+      etna_cmd_stream_reserve(stream, 38); /* worst case - both pipes multi=1, RS_SINGLE_BUFFER */
       ETNA_CONTEXT_ATOMIC_EMIT(ctx);
       etna_coalesce_start(stream, &coalesce);
       /* 0/1 */ EMIT_STATE(RS_CONFIG, cs->RS_CONFIG);
@@ -752,7 +752,7 @@ etna_try_rs_blit(struct pipe_context *pctx,
    }
 
    /* try to find a exact format match first */
-   uint32_t format = translate_rs_format(blit_info->dst.format, ctx->screen->info->halti >= 5);
+   uint32_t format = translate_rs_format(blit_info->dst.format, ctx->screen->info);
    /* When not resolving MSAA, but only doing a layout conversion, we can get
     * away with a fallback format of matching size.
     */
@@ -951,8 +951,8 @@ etna_try_rs_blit(struct pipe_context *pctx,
       .width = width,
       .height = height,
       .tile_count = src_lev->layer_stride /
-                    etna_screen_get_tile_size(ctx->screen, src_lev->ts_mode,
-                                              src->base.nr_samples > 1),
+                    eil_ts_tile_size_B(ctx->screen->info, src_lev->ts_mode,
+                                       src->base.nr_samples > 1),
    });
 
    etna_submit_rs_state(ctx, &copy_to_screen);

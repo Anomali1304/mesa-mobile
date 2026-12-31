@@ -22,14 +22,17 @@
 
 static unsigned
 radv_tex_dim(VkImageType image_type, VkImageViewType view_type, unsigned nr_layers, unsigned nr_samples,
-             bool is_storage_image, bool gfx9)
+             bool is_storage_image, bool gfx9, bool gfx6_bc_1d_workaround)
 {
    if (view_type == VK_IMAGE_VIEW_TYPE_CUBE || view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
       return is_storage_image ? V_008F1C_SQ_RSRC_IMG_2D_ARRAY : V_008F1C_SQ_RSRC_IMG_CUBE;
 
-   /* GFX9 allocates 1D textures as 2D. */
-   if (gfx9 && image_type == VK_IMAGE_TYPE_1D)
+   /* GFX9 allocates 1D textures as 2D.
+    * GFX6: Image stores don't work with integer views of BC 1D images.
+    */
+   if ((gfx9 || gfx6_bc_1d_workaround) && image_type == VK_IMAGE_TYPE_1D)
       image_type = VK_IMAGE_TYPE_2D;
+
    switch (image_type) {
    case VK_IMAGE_TYPE_1D:
       return nr_layers > 1 ? V_008F1C_SQ_RSRC_IMG_1D_ARRAY : V_008F1C_SQ_RSRC_IMG_1D;
@@ -94,7 +97,8 @@ radv_make_texture_descriptor(struct radv_device *device, struct radv_image *imag
                              unsigned first_level, unsigned last_level, unsigned first_layer, unsigned last_layer,
                              unsigned width, unsigned height, unsigned depth, float min_lod, uint32_t *state,
                              uint32_t *fmask_state, const struct ac_surf_nbc_view *nbc_view,
-                             const VkImageViewSlicedCreateInfoEXT *sliced_3d)
+                             const VkImageViewSlicedCreateInfoEXT *sliced_3d, bool fmask_as_storage_image,
+                             bool gfx6_bc_1d_workaround, bool gfx103_mall_non_temporal)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
    const bool create_2d_view_of_3d =
@@ -124,7 +128,7 @@ radv_make_texture_descriptor(struct radv_device *device, struct radv_image *imag
       type = V_008F1C_SQ_RSRC_IMG_3D;
    } else {
       type = radv_tex_dim(image->vk.image_type, view_type, image->vk.array_layers, image->vk.samples, is_storage_image,
-                          pdev->info.gfx_level == GFX9);
+                          pdev->info.gfx_level == GFX9, gfx6_bc_1d_workaround);
    }
 
    if (type == V_008F1C_SQ_RSRC_IMG_1D_ARRAY) {
@@ -182,13 +186,17 @@ radv_make_texture_descriptor(struct radv_device *device, struct radv_image *imag
          {
             .nbc_view = nbc_view,
             .uav3d = array_pitch,
+            .gfx103_mall_non_temporal = gfx103_mall_non_temporal,
          },
       .dcc_enabled = radv_dcc_enabled(image, first_level),
       .tc_compat_htile_enabled = radv_tc_compat_htile_enabled(image, first_level),
       .aniso_single_level = !pdev->drirc.debug.disable_aniso_single_level,
    };
 
-   ac_build_texture_descriptor(&pdev->info, &tex_state, &state[0]);
+   if (fmask_as_storage_image)
+      fmask_state = &state[0];
+   else
+      ac_build_texture_descriptor(&pdev->info, &tex_state, &state[0]);
 
    /* Initialize the sampler view for FMASK. */
    if (fmask_state) {
@@ -201,12 +209,14 @@ radv_make_texture_descriptor(struct radv_device *device, struct radv_image *imag
             .width = width,
             .height = height,
             .depth = depth,
-            .type = radv_tex_dim(image->vk.image_type, view_type, image->vk.array_layers, 0, false, false),
+            .type = radv_tex_dim(image->vk.image_type, view_type, image->vk.array_layers, 0, false, false, false),
             .first_layer = first_layer,
             .last_layer = last_layer,
             .num_samples = image->vk.samples,
             .num_storage_samples = image->vk.samples,
-            .tc_compat_cmask = radv_image_is_tc_compat_cmask(image),
+            .tc_compat_cmask = !fmask_as_storage_image && radv_image_is_tc_compat_cmask(image),
+            .fmask_as_integer = fmask_as_storage_image,
+            .gfx103_mall_non_temporal = gfx103_mall_non_temporal,
          };
 
          ac_build_fmask_descriptor(pdev->info.gfx_level, &ac_state, &fmask_state[0]);
@@ -232,7 +242,8 @@ static void
 radv_image_view_make_descriptor(struct radv_image_view *iview, struct radv_device *device, VkFormat vk_format,
                                 const VkComponentMapping *components, bool is_storage_image, bool disable_compression,
                                 bool enable_compression, unsigned plane_id, unsigned descriptor_plane_id,
-                                const VkImageViewSlicedCreateInfoEXT *sliced_3d)
+                                const VkImageViewSlicedCreateInfoEXT *sliced_3d, bool fmask_as_storage_image,
+                                bool gfx6_bc_1d_workaround, bool gfx103_mall_non_temporal)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_image *image = iview->image;
@@ -321,7 +332,11 @@ radv_image_view_make_descriptor(struct radv_image_view *iview, struct radv_devic
       vk_format_get_plane_width(image->vk.format, plane_id, extent.width),
       vk_format_get_plane_height(image->vk.format, plane_id, extent.height), extent.depth, iview->vk.min_lod,
       descriptor->plane_descriptors[descriptor_plane_id],
-      descriptor_plane_id || is_storage_image ? NULL : descriptor->fmask_descriptor, &iview->nbc_view, sliced_3d);
+      descriptor_plane_id || is_storage_image ? NULL : descriptor->fmask_descriptor, &iview->nbc_view, sliced_3d,
+      fmask_as_storage_image, gfx6_bc_1d_workaround, gfx103_mall_non_temporal);
+
+   if (fmask_as_storage_image)
+      return; /* the FMASK descriptor is complete now */
 
    const struct legacy_surf_level *base_level_info = NULL;
    if (pdev->info.gfx_level <= GFX8) {
@@ -348,7 +363,8 @@ radv_image_view_make_descriptor(struct radv_image_view *iview, struct radv_devic
  * Determine if the given image view can be fast cleared.
  */
 static bool
-radv_image_view_can_fast_clear(const struct radv_device *device, const struct radv_image_view *iview)
+radv_image_view_can_fast_clear(const struct radv_device *device, const struct radv_image_view *iview,
+                               bool is_attachment)
 {
    struct radv_image *image;
 
@@ -357,7 +373,7 @@ radv_image_view_can_fast_clear(const struct radv_device *device, const struct ra
    image = iview->image;
 
    /* Only fast clear if the image itself can be fast cleared. */
-   if (!radv_image_can_fast_clear(device, image))
+   if (is_attachment ? !image->support_attachment_fast_clear : !image->support_image_fast_clear)
       return false;
 
    /* Only fast clear if all layers are bound when comp-to-single isn't supported. */
@@ -645,7 +661,8 @@ radv_image_view_init(struct radv_image_view *iview, struct radv_device *device,
       }
    }
 
-   iview->support_fast_clear = radv_image_view_can_fast_clear(device, iview);
+   iview->support_image_fast_clear = radv_image_view_can_fast_clear(device, iview, false);
+   iview->support_attachment_fast_clear = radv_image_view_can_fast_clear(device, iview, true);
    iview->disable_dcc_mrt = extra_create_info ? extra_create_info->disable_dcc_mrt : false;
    iview->disable_tc_compat_cmask_mrt = extra_create_info ? extra_create_info->disable_tc_compat_cmask_mrt : false;
 
@@ -653,12 +670,18 @@ radv_image_view_init(struct radv_image_view *iview, struct radv_device *device,
    const bool stencil_compress_disable = extra_create_info ? extra_create_info->stencil_compress_disable : false;
    bool disable_compression = extra_create_info ? extra_create_info->disable_compression : false;
    bool enable_compression = extra_create_info ? extra_create_info->enable_compression : false;
+   bool fmask_as_storage_image = extra_create_info ? extra_create_info->fmask_as_storage_image : false;
+   bool gfx6_bc_1d_workaround = extra_create_info ? extra_create_info->gfx6_bc_1d_workaround : false;
+   bool gfx103_mall_non_temporal = extra_create_info ? extra_create_info->gfx103_mall_non_temporal : false;
+
    for (unsigned i = 0; i < plane_count; ++i) {
       VkFormat format = vk_format_get_plane_format(iview->vk.view_format, i);
       radv_image_view_make_descriptor(iview, device, format, &pCreateInfo->components, false, disable_compression,
-                                      enable_compression, iview->plane_id + i, i, NULL);
+                                      enable_compression, iview->plane_id + i, i, NULL, false, false,
+                                      gfx103_mall_non_temporal);
       radv_image_view_make_descriptor(iview, device, format, &pCreateInfo->components, true, disable_compression,
-                                      enable_compression, iview->plane_id + i, i, sliced_3d);
+                                      enable_compression, iview->plane_id + i, i, sliced_3d, fmask_as_storage_image,
+                                      gfx6_bc_1d_workaround, gfx103_mall_non_temporal);
    }
 
    if (iview->vk.usage & VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR)
@@ -693,8 +716,8 @@ radv_hiz_image_view_init(struct radv_image_view *iview, struct radv_device *devi
 
    iview->image = image;
 
-   const uint32_t type =
-      radv_tex_dim(image->vk.image_type, iview->vk.view_type, image->vk.array_layers, image->vk.samples, true, false);
+   const uint32_t type = radv_tex_dim(image->vk.image_type, iview->vk.view_type, image->vk.array_layers,
+                                      image->vk.samples, true, false, false);
 
    const struct ac_gfx12_hiz_state hiz_state = {
       .surf = &image->planes[0].surface,

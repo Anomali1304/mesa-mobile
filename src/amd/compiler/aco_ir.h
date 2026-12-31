@@ -10,8 +10,8 @@
 #include "aco_interface.h"
 #include "aco_opcodes.h"
 #include "aco_shader_info.h"
-#include "aco_util.h"
 
+#include "util/aco_util.h"
 #include "util/bitset.h"
 #include "util/compiler.h"
 #include "util/shader_stats.h"
@@ -22,7 +22,6 @@
 #include "ac_shader_util.h"
 #include "amd_family.h"
 #include <algorithm>
-#include <bitset>
 #include <memory>
 #include <vector>
 
@@ -1141,26 +1140,23 @@ struct ABI {
    /* Maximum number of registers allowed to be used by parameters */
    RegisterDemand max_param_demand;
 
-   void preservedRegisters(BITSET_DECLARE(regs, 512),
+   void preservedRegisters(bitset<512>& regs,
                            RegisterDemand reg_limit = RegisterDemand(256, 128)) const
    {
-      unsigned size = DIV_ROUND_UP(512, BITSET_WORDBITS) * sizeof(BITSET_WORD);
-      memset(regs, 0, size);
-
       /* Fill out preserved ranges by repeating the register block across the register file */
 
       /* SGPR ranges */
       unsigned gpr_offset = block_size.clobbered_first ? block_size.clobbered_size.sgpr : 0;
       while (gpr_offset < (unsigned)reg_limit.sgpr) {
          unsigned end = MIN2((unsigned)reg_limit.sgpr, gpr_offset + block_size.preserved_size.sgpr);
-         BITSET_SET_RANGE(regs, gpr_offset, end - 1);
+         regs.set_range(gpr_offset, end - 1);
          gpr_offset = end + block_size.clobbered_size.sgpr;
       }
       /* VGPR ranges */
       gpr_offset = block_size.clobbered_first ? block_size.clobbered_size.vgpr : 0;
       while (gpr_offset < (unsigned)reg_limit.vgpr) {
          unsigned end = MIN2((unsigned)reg_limit.vgpr, gpr_offset + block_size.preserved_size.vgpr);
-         BITSET_SET_RANGE(regs, 256 + gpr_offset, 256 + end - 1);
+         regs.set_range(256 + gpr_offset, 256 + end - 1);
          gpr_offset = end + block_size.clobbered_size.vgpr;
       }
    }
@@ -1247,8 +1243,8 @@ struct Instruction {
       RegisterDemand register_demand;
    };
 
-   aco::span<Operand> operands;
-   aco::span<Definition> definitions;
+   span<Operand, uint16_t, relative_pointer<uint16_t>> operands;
+   span<Definition, uint16_t, relative_pointer<uint16_t>> definitions;
 
    constexpr bool usesModifiers() const noexcept;
 
@@ -2394,8 +2390,9 @@ public:
    struct {
       FILE* output = stderr;
       bool shorten_messages = false;
-      void (*func)(void* private_data, enum aco_compiler_debug_level level, const char* message);
-      void* private_data;
+      void (*func)(void* private_data, enum aco_compiler_debug_level level,
+                   const char* message) = nullptr;
+      void* private_data = nullptr;
    } debug;
 
    void allocateRange(unsigned amount)
@@ -2657,7 +2654,8 @@ typedef struct {
    const int16_t opcode_gfx11[static_cast<int>(aco_opcode::num_opcodes)];
    const int16_t opcode_gfx11_7[static_cast<int>(aco_opcode::num_opcodes)];
    const int16_t opcode_gfx12[static_cast<int>(aco_opcode::num_opcodes)];
-   const std::bitset<static_cast<int>(aco_opcode::num_opcodes)> is_atomic;
+   const int16_t opcode_gfx13[static_cast<int>(aco_opcode::num_opcodes)];
+   const bitset<static_cast<int>(aco_opcode::num_opcodes)> is_atomic;
    const char* name[static_cast<int>(aco_opcode::num_opcodes)];
    const aco::Format format[static_cast<int>(aco_opcode::num_opcodes)];
    const instr_class classes[static_cast<int>(aco_opcode::num_opcodes)];

@@ -225,7 +225,8 @@ could_be_mac(const jay_shader *s, const jay_inst *I)
     *
     * Older platforms seem to actually need that restriction.
     */
-   return (I->op == JAY_OPCODE_MAD && I->type == JAY_TYPE_F32) &&
+   return s->devinfo->ver < 35 &&
+          (I->op == JAY_OPCODE_MAD && I->type == JAY_TYPE_F32) &&
           !jay_simd_split(s, I) &&
           !(I->src[0].negate || I->src[0].abs) &&
           !(jay_debug & JAY_DBG_STRICT) &&
@@ -475,12 +476,14 @@ pass(jay_function *func)
 
       assert(ip == ip_bound);
 
-      /* Zero per-block allocation */
+      /* Zero per-block allocations. */
+      unsigned nr_ip = ip_bound - min_ip;
+
       for (unsigned i = 0; i < nr_accums; ++i) {
-         BITSET_CLEAR_RANGE(in_use[i], min_ip, ip);
+         BITSET_CLEAR_COUNT(in_use[i], min_ip, nr_ip);
       }
 
-      memset(ra + min_ip, 0, (ip - min_ip) * sizeof(*ra));
+      memset(ra + min_ip, 0, nr_ip * sizeof(*ra));
    }
 
    util_dynarray_fini(&candidates);

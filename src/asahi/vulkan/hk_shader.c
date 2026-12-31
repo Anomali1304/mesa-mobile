@@ -173,7 +173,6 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
 
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
 
-   NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
 
    /* Optimize but allow copies because we haven't lowered them yet */
@@ -1349,7 +1348,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
    }
 
    const bool dump_vk =
-      info->flags & VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
+      info->internal_flags & VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
 
    size_t debug_agx_size = 0;
    char *debug_agx_buffer = NULL;

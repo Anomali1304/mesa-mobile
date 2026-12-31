@@ -166,11 +166,14 @@ panvk_per_arch(get_physical_device_extensions)(
 #endif
       .EXT_descriptor_indexing = PAN_ARCH >= 9,
       .EXT_dynamic_rendering_unused_attachments = true,
+      .EXT_descriptor_buffer = PAN_ARCH >= 9,
       .EXT_extended_dynamic_state = true,
       .EXT_extended_dynamic_state2 = true,
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_acquire_unmodified = true,
       .EXT_external_memory_dma_buf = true,
+      /* kbase has no DRM sync objects */
+      .EXT_external_semaphore_drm_syncobj = !device->kbase_node_path[0],
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_graphics_pipeline_library = true,
@@ -853,6 +856,15 @@ panvk_per_arch(get_physical_device_features)(
 
       /* VK_KHR_extended_flags */
       .extendedFlags = true,
+
+      /* VK_EXT_descriptor_buffer */
+      .descriptorBuffer = PAN_ARCH >= 9,
+      .descriptorBufferCaptureReplay = false,
+      .descriptorBufferPushDescriptors = PAN_ARCH >= 9,
+      .descriptorBufferImageLayoutIgnored = PAN_ARCH >= 9,
+
+      /* VK_EXT_external_semaphore_drm_syncobj */
+      .externalSemaphoreDrmSyncobj = !device->kbase_node_path[0],
    };
 }
 
@@ -888,6 +900,20 @@ get_conformance_version()
    return (VkConformanceVersion){0, 0, 0, 0};
 }
 
+static uint32_t
+get_device_id(uint64_t gpu_id)
+{
+   if (PAN_ARCH >= 15)
+      return ((PAN_ID64_32BIT_ARCH_MAJOR_COMPAT << 28) |
+              (PAN_ID64_ARCH_MAJOR(gpu_id) << 20) |
+              (PAN_ID64_ARCH_MINOR(gpu_id) << 12) |
+              ((PAN_ID64_PRODUCT_MAJOR(gpu_id) & 0xF) << 8) |
+              ((PAN_ID64_VERSION_MAJOR(gpu_id) & 0xF) << 4) |
+              (PAN_ID64_VERSION_MINOR(gpu_id) & 0xF));
+   assert(gpu_id <= UINT32_MAX);
+   return gpu_id;
+}
+
 void
 panvk_per_arch(get_physical_device_properties)(
    const struct panvk_instance *instance,
@@ -906,9 +932,11 @@ panvk_per_arch(get_physical_device_properties)(
 
    const bool has_disk_cache = device->vk.disk_cache != NULL;
    const bool has_sparse = PAN_ARCH >= 10 && !device->kbase_node_path[0];
+   unsigned max_threads_per_wg =
+      pan_max_threads_per_wg(&device->kmod.dev->props);
 
    /* Ensure that the max threads count per workgroup is valid for Bifrost */
-   assert(PAN_ARCH > 8 || device->kmod.dev->props.max_threads_per_wg <= 1024);
+   assert(PAN_ARCH > 8 || max_threads_per_wg <= 1024);
 
    float pointSizeRangeMin;
    float pointSizeRangeMax;
@@ -927,7 +955,7 @@ panvk_per_arch(get_physical_device_properties)(
       .driverVersion = vk_get_driver_version(),
       .vendorID =
          instance->drirc.debug.force_vk_vendor ? instance->drirc.debug.force_vk_vendor : ARM_VENDOR_ID,
-      .deviceID = device->kmod.dev->props.gpu_id,
+      .deviceID = get_device_id(device->kmod.dev->props.gpu_id),
       .deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
 
       /* Vulkan 1.0 limits */
@@ -1048,11 +1076,10 @@ panvk_per_arch(get_physical_device_properties)(
       /* We could also split into serveral jobs but this has many limitations.
        * As such we limit to the max threads per workgroup supported by the GPU.
        */
-      .maxComputeWorkGroupInvocations =
-         device->kmod.dev->props.max_threads_per_wg,
-      .maxComputeWorkGroupSize = {device->kmod.dev->props.max_threads_per_wg,
-                                  device->kmod.dev->props.max_threads_per_wg,
-                                  device->kmod.dev->props.max_threads_per_wg},
+      .maxComputeWorkGroupInvocations = max_threads_per_wg,
+      .maxComputeWorkGroupSize = {max_threads_per_wg,
+                                  max_threads_per_wg,
+                                  max_threads_per_wg},
       /* 8-bit subpixel precision. */
       .subPixelPrecisionBits = 8,
       .subTexelPrecisionBits = 8,
@@ -1254,8 +1281,7 @@ panvk_per_arch(get_physical_device_properties)(
       .minSubgroupSize = pan_subgroup_size(PAN_ARCH),
       .maxSubgroupSize = pan_subgroup_size(PAN_ARCH),
       .maxComputeWorkgroupSubgroups =
-         device->kmod.dev->props.max_threads_per_wg /
-         pan_subgroup_size(PAN_ARCH),
+         max_threads_per_wg / pan_subgroup_size(PAN_ARCH),
       .requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT,
       .maxInlineUniformBlockSize = MAX_INLINE_UNIFORM_BLOCK_SIZE,
       .maxPerStageDescriptorInlineUniformBlocks =
@@ -1318,7 +1344,7 @@ panvk_per_arch(get_physical_device_properties)(
       .nonStrictSinglePixelWideLinesUseParallelogram = false,
       .nonStrictWideLinesUseParallelogram = false,
       .blockTexelViewCompatibleMultipleLayers = true,
-      .maxCombinedImageSamplerDescriptorCount = 1,
+      .maxCombinedImageSamplerDescriptorCount = 3,
       /* We don't implement VK_KHR_fragment_shading_rate */
       .fragmentShadingRateClampCombinerInputs = false,
       .defaultRobustnessStorageBuffers =
@@ -1448,6 +1474,65 @@ panvk_per_arch(get_physical_device_properties)(
 
       /* VK_KHR_copy_memory_indirect */
       .supportedQueues = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT,
+
+      /* VK_EXT_descriptor_buffer */
+      .combinedImageSamplerDescriptorSingleArray = PAN_ARCH >= 9,
+      .bufferlessPushDescriptors = PAN_ARCH >= 9,
+      .descriptorBufferOffsetAlignment =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .maxDescriptorBufferBindings =
+         PAN_ARCH >= 9 ? MAX_SETS : 0,
+      .maxResourceDescriptorBufferBindings =
+         PAN_ARCH >= 9 ? MAX_SETS : 0,
+      .maxSamplerDescriptorBufferBindings =
+         PAN_ARCH >= 9 ? MAX_SETS : 0,
+      .maxEmbeddedImmutableSamplerBindings =
+         PAN_ARCH >= 9 ? MAX_SETS : 0,
+      .maxEmbeddedImmutableSamplers =
+         PAN_ARCH >= 9 ? MAX_PER_SET_SAMPLERS * MAX_SETS : 0,
+      .bufferCaptureReplayDescriptorDataSize = 0,
+      .imageCaptureReplayDescriptorDataSize = 0,
+      .imageViewCaptureReplayDescriptorDataSize = 0,
+      .samplerCaptureReplayDescriptorDataSize = 0,
+      .accelerationStructureCaptureReplayDescriptorDataSize = 0,
+      .EDBsamplerDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .combinedImageSamplerDescriptorSize =
+         PAN_ARCH >= 9 ? 2 * PANVK_DESCRIPTOR_SIZE : 0,
+      .sampledImageDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .storageImageDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .uniformTexelBufferDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .robustUniformTexelBufferDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .storageTexelBufferDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .robustStorageTexelBufferDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .uniformBufferDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .robustUniformBufferDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .storageBufferDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .robustStorageBufferDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .inputAttachmentDescriptorSize =
+         PAN_ARCH >= 9 ? PANVK_DESCRIPTOR_SIZE : 0,
+      .accelerationStructureDescriptorSize = 0,
+      .maxSamplerDescriptorBufferRange =
+         PAN_ARCH >= 9 ? UINT32_MAX : 0,
+      .maxResourceDescriptorBufferRange =
+         PAN_ARCH >= 9 ? UINT32_MAX : 0,
+      .resourceDescriptorBufferAddressSpaceSize =
+         PAN_ARCH >= 9 ? UINT32_MAX : 0,
+      .samplerDescriptorBufferAddressSpaceSize =
+         PAN_ARCH >= 9 ? UINT32_MAX : 0,
+      .descriptorBufferAddressSpaceSize =
+         PAN_ARCH >= 9 ? UINT32_MAX : 0,
+
    };
 
    snprintf(properties->deviceName, sizeof(properties->deviceName), "%s",

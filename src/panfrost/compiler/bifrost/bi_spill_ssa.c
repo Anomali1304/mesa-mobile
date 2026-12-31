@@ -12,6 +12,7 @@
 #include "util/u_dynarray.h"
 #include "util/u_qsort.h"
 #include "bi_builder.h"
+#include "bi_debug.h"
 #include "bifrost_nir.h"
 #include "compiler.h"
 
@@ -184,6 +185,9 @@ struct spill_ctx {
     */
    bi_instr **remat;
 
+   /* Which register of the definition's vector the value is */
+   uint8_t *remat_comp;
+
    /* Maximum register pressure allowed */
    unsigned k;
 
@@ -342,12 +346,66 @@ can_remat(bi_instr *I)
    }
 }
 
+static bool
+is_varying_remat(const bi_instr *I)
+{
+   return I->op == BI_OPCODE_LD_VAR_BUF_IMM_F32 ||
+          I->op == BI_OPCODE_LD_VAR_BUF_IMM_F16;
+}
+
+/* Byte offset of a register of a varying load */
+static unsigned
+varying_offset(const bi_instr *I, unsigned comp)
+{
+   const bool src16 = I->source_format == BI_SOURCE_FORMAT_F16 ||
+                      I->source_format == BI_SOURCE_FORMAT_FLAT16;
+   const unsigned channel = I->op == BI_OPCODE_LD_VAR_BUF_IMM_F16 ? 2 * comp
+                                                                  : comp;
+
+   return I->index + channel * (src16 ? 2 : 4);
+}
+
+/*
+ * A varying is the same wherever it is loaded, and to load it again costs the
+ * varying unit, not the load/store unit that spills and fills keep busy. What
+ * lives long is not the vector but the registers it is split into.
+ *
+ * Only for loads that need no position in a register: center and flat.
+ */
+static bool
+can_remat_varying(const bi_context *ctx, bi_instr *I, unsigned comp)
+{
+   /* bi_opt_var_position_chain() comes later: this load may go away, and no
+    * other may count on the position that it stores. */
+   assert(I->update != BI_UPDATE_RETRIEVE);
+
+   return only_const_sources(I) && I->update == BI_UPDATE_STORE &&
+          varying_offset(I, comp) < pan_ld_var_buf_off_size(ctx->arch);
+}
+
+static bi_instr *
+remat_varying_to(bi_builder *b, bi_index dst, bi_instr *I, unsigned comp)
+{
+   const bool half = I->op == BI_OPCODE_LD_VAR_BUF_IMM_F16;
+   const unsigned left = (I->vecsize + 1) - (half ? 2 * comp : comp);
+
+   return bi_ld_var_buf_imm_to(
+      b, half ? 16 : 32, dst, I->src[0], I->register_format, I->sample,
+      I->source_format, I->update,
+      half && left > 1 ? BI_VECSIZE_V2 : BI_VECSIZE_NONE,
+      varying_offset(I, comp));
+}
+
 static bi_instr *
 remat_to(bi_builder *b, bi_index dst, struct spill_ctx *ctx, unsigned node)
 {
    assert(dst.type == BI_INDEX_NORMAL);
    assert(node < ctx->spill_max);
    bi_instr *I = ctx->remat[node];
+
+   if (is_varying_remat(I))
+      return remat_varying_to(b, dst, I, ctx->remat_comp[node]);
+
    assert(can_remat(I));
 
    switch (I->op) {
@@ -1484,15 +1542,38 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
 
    dist_t *next_uses = rzalloc_array(memctx, dist_t, ctx->ssa_alloc);
    bi_instr **remat = rzalloc_array(memctx, bi_instr *, ctx->ssa_alloc);
+   uint8_t *remat_comp = rzalloc_array(memctx, uint8_t, ctx->ssa_alloc);
    uint32_t *sizes = rzalloc_array(memctx, uint32_t, ctx->ssa_alloc);
 
    /* now record instructions that can be easily re-materialized */
+   const bool varyings = ctx->arch == 9 && !bifrost_no_var_remat();
+   bi_instr **loads =
+      varyings ? rzalloc_array(memctx, bi_instr *, ctx->ssa_alloc) : NULL;
    bi_foreach_instr_global(ctx, I) {
+      if (varyings && I->op == BI_OPCODE_SPLIT_I32 && bi_is_ssa(I->src[0]) &&
+          loads[I->src[0].value]) {
+         bi_instr *load = loads[I->src[0].value];
+
+         bi_foreach_ssa_dest(I, d) {
+            if (can_remat_varying(ctx, load, d)) {
+               remat[I->dest[d].value] = load;
+               remat_comp[I->dest[d].value] = d;
+            }
+         }
+         continue;
+      }
+
       if (I->nr_dests == 0 || I->dest[0].type != BI_INDEX_NORMAL)
          continue;
       unsigned idx = I->dest[0].value;
       if (can_remat(I))
          remat[idx] = I;
+
+      if (varyings && is_varying_remat(I)) {
+         loads[idx] = I;
+         if (bi_count_write_registers(I, 0) == 1 && can_remat_varying(ctx, I, 0))
+            remat[idx] = I;
+      }
    }
 
    bi_record_sizes(ctx, sizes);
@@ -1535,6 +1616,7 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
          .shader = ctx,
          .n_alloc = n,
          .remat = remat,
+         .remat_comp = remat_comp,
          .next_uses = next_uses,
          .block = block,
          .blocks = blocks,
@@ -1566,6 +1648,7 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
          .shader = ctx,
          .n_alloc = n,
          .remat = remat,
+         .remat_comp = remat_comp,
          .block = block,
          .blocks = blocks,
          .k = k,

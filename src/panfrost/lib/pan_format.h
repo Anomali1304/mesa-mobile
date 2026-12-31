@@ -128,8 +128,8 @@ static inline bool pan_format_is_yuv(enum pipe_format f);
 static inline unsigned
 pan_format_tib_size(enum pipe_format format, bool internal)
 {
-   /* YUV8* uses R8G8B8A8, YUV10* uses R8G8B8A2 internal formats so all YUV
-    * render targets use a 32-bit tile buffer */
+   /* YUV8* uses R8G8B8A8, YUV10* uses R10G10B10A2 internal formats so all
+    * YUV render targets use a 32-bit tile buffer */
    if (pan_format_is_yuv(format))
       return 4;
 
@@ -187,6 +187,8 @@ extern const struct pan_blendable_format
    pan_blendable_formats_v13[PIPE_FORMAT_COUNT];
 extern const struct pan_blendable_format
    pan_blendable_formats_v14[PIPE_FORMAT_COUNT];
+extern const struct pan_blendable_format
+   pan_blendable_formats_v15[PIPE_FORMAT_COUNT];
 
 uint8_t pan_raw_format_mask_midgard(enum pipe_format *formats);
 
@@ -222,6 +224,7 @@ extern const struct pan_format pan_pipe_format_v11[PIPE_FORMAT_COUNT];
 extern const struct pan_format pan_pipe_format_v12[PIPE_FORMAT_COUNT];
 extern const struct pan_format pan_pipe_format_v13[PIPE_FORMAT_COUNT];
 extern const struct pan_format pan_pipe_format_v14[PIPE_FORMAT_COUNT];
+extern const struct pan_format pan_pipe_format_v15[PIPE_FORMAT_COUNT];
 
 static inline const struct pan_format *
 pan_format_table(unsigned arch)
@@ -354,10 +357,10 @@ pan_yuv_rt_internal_format(enum pipe_format format)
    assert(pan_format_is_yuv(format));
 
    switch (format) {
-   case PIPE_FORMAT_G8_B8R8_420_UNORM:
-   case PIPE_FORMAT_G8_B8_R8_420_UNORM:
    case PIPE_FORMAT_R8_G8B8_420_UNORM:
    case PIPE_FORMAT_R8_B8G8_420_UNORM:
+   case PIPE_FORMAT_G8_B8R8_420_UNORM:
+   case PIPE_FORMAT_G8_B8_R8_420_UNORM:
       return PIPE_FORMAT_R8G8B8A8_UNORM;
    case PIPE_FORMAT_X6G10_X6B10X6R10_420_UNORM:
       return PIPE_FORMAT_R10G10B10A2_UNORM;

@@ -1,31 +1,11 @@
-/**************************************************************************
-
-Copyright 1998-1999 Precision Insight, Inc., Cedar Park, Texas.
-Copyright 2000 VA Linux Systems, Inc.
-Copyright (c) 2002, 2008, 2009 Apple Computer, Inc.
-All Rights Reserved.
-
-Permission is hereby granted, free of charge, to any person obtaining a
-copy of this software and associated documentation files (the
-"Software"), to deal in the Software without restriction, including
-without limitation the rights to use, copy, modify, merge, publish,
-distribute, sub license, and/or sell copies of the Software, and to
-permit persons to whom the Software is furnished to do so, subject to
-the following conditions:
-
-The above copyright notice and this permission notice (including the
-next paragraph) shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
-OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.
-IN NO EVENT SHALL PRECISION INSIGHT AND/OR ITS SUPPLIERS BE LIABLE FOR
-ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
-TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
-SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-**************************************************************************/
+/*
+ * Copyright 1998-1999 Precision Insight, Inc., Cedar Park, Texas.
+ * Copyright 2000 VA Linux Systems, Inc.
+ * Copyright (c) 2002, 2008, 2009 Apple Computer, Inc.
+ * All Rights Reserved.
+ *
+ * SPDX-License-Identifier: MIT
+ */
 
 /*
  * Authors:
@@ -43,7 +23,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #define APPLEDRINAME "Apple-DRI"
 
 #define APPLE_DRI_MAJOR_VERSION	1       /* current version numbers */
-#define APPLE_DRI_MINOR_VERSION	0
+#define APPLE_DRI_MINOR_VERSION	1
 #define APPLE_DRI_PATCH_VERSION	0
 
 typedef struct _AppleDRIQueryVersion
@@ -173,6 +153,38 @@ typedef struct _AppleDRINotify
 } xAppleDRINotifyEvent;
 #define sz_xAppleDRINotifyEvent	32
 
+typedef struct _AppleDRISelectSurfaceShape
+{
+   CARD8 reqType;               /* always DRIReqCode */
+   CARD8 driReqType;            /* always X_AppleDRISelectSurfaceShape */
+   CARD16 length B16;           /* 2 */
+   BOOL enable;                 /* xTrue: send shape events for the surfaces of this client.  The server sends the
+                                 * region of every surface at once, also when the events are on already. */
+   CARD8 pad1;
+   CARD16 pad2 B16;
+} xAppleDRISelectSurfaceShapeReq;
+#define sz_xAppleDRISelectSurfaceShapeReq	8
+
+typedef struct _AppleDRISurfaceShape
+{
+   BYTE type;                   /* always eventBase + AppleDRISurfaceNotify */
+   BYTE kind;                   /* always AppleDRISurfaceNotifyShape */
+   CARD16 sequenceNumber B16;
+   CARD16 first B16;            /* index of box 0 of this event in the region */
+   CARD16 count B16;            /* boxes in the region, or AppleDRISurfaceShapeUnknown */
+   CARD16 width B16;            /* surface width, as the server sets the surface bounds */
+   CARD16 height B16;           /* surface height */
+   CARD32 arg B32;              /* surface uid, at the same offset as in xAppleDRINotifyEvent */
+   INT16 x1_0 B16;              /* box first */
+   INT16 y1_0 B16;
+   INT16 x2_0 B16;
+   INT16 y2_0 B16;
+   INT16 x1_1 B16;              /* box first + 1, zero when first + 1 >= count */
+   INT16 y1_1 B16;
+   INT16 x2_1 B16;
+   INT16 y2_1 B16;
+} xAppleDRISurfaceShapeEvent;
+#define sz_xAppleDRISurfaceShapeEvent	32
 
 typedef struct
 {

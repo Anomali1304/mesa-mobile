@@ -26,7 +26,7 @@ propagate_cmod(jay_function *func, jay_inst *I, jay_inst **defs)
    jay_inst *def = NULL;
 
    /* TODO: Generalize cmod propagation */
-   if (jay_type_size_bits(cmp_type) != 32)
+   if (!jay_is_null(I->dst) || jay_type_size_bits(cmp_type) != 32)
       return false;
 
    /* Pattern match `cmp ssa, 0` or `cmp 0, ssa`. */
@@ -126,6 +126,28 @@ propagate_not(jay_inst *I, unsigned s, jay_inst *mod)
    }
 }
 
+static bool
+fuse_cmp_dst(jay_inst *sel, jay_inst **defs)
+{
+   jay_inst *cmp = defs[jay_index(sel->src[2])];
+   unsigned bits = jay_type_size_bits(sel->type);
+   assert(!sel->predication);
+
+   if (cmp->op == JAY_OPCODE_CMP &&
+       (jay_is_null(cmp->dst) && !cmp->predication) &&
+       (jay_is_imm(sel->src[0]) &&
+        jay_as_uint(sel->src[0]) == BITFIELD_MASK(bits)) &&
+       (jay_is_imm(sel->src[1]) && jay_as_uint(sel->src[1]) == 0) &&
+       jay_type_size_bits(cmp->type) == bits &&
+       !sel->src[2].negate) {
+
+      cmp->dst = sel->dst;
+      return true;
+   }
+
+   return false;
+}
+
 /**
  * Fuse demote(cmp(x, y) != 0) to demote(x CMP y).
  */
@@ -202,6 +224,12 @@ propagate_forwards(jay_function *f)
             continue;
 
          if (def->op == JAY_OPCODE_MOV) {
+            /* 16-bit lowering aliases UNPACK outputs directly onto its source
+             * halves, so the source must stay an SSA register in dst.file.
+             */
+            if (I->op == JAY_OPCODE_UNPACK && def->src[0].file != I->dst.file)
+               continue;
+
             /* Default values must have the same file as their dest, do not
              * propagate invalid there.
              *
@@ -211,6 +239,8 @@ propagate_forwards(jay_function *f)
              */
             if ((I->src[s].file == def->src[0].file) ||
                 (s <= I->num_srcs - I->predication &&
+                 !(s == 0 && jay_opcode_infos[I->op].shuffle) &&
+                 !(I->op == JAY_OPCODE_SLICE_VNNI && s == 1) &&
                  !(I->src[s].file == UFLAG && !jay_is_imm(def->src[0])) &&
                  !(I->src[s].file == FLAG) &&
                  !(I->predication &&
@@ -223,11 +253,7 @@ propagate_forwards(jay_function *f)
                  !(jay_is_imm(def->src[0]) && I->src[s].negate) &&
                  (jay_num_values(I->src[s]) == jay_num_values(def->src[0]) ||
                   I->src[s].file != GPR ||
-                  def->src[0].file != UGPR ||
-                  (jay_type_size_bits(jay_src_type(I, s)) ==
-                      jay_type_size_bits(def->type) &&
-                   def->type == I->type &&
-                   !jay_is_shuffle_like(I))) &&
+                  def->src[0].file != UGPR) &&
                  !(jay_is_imm(def->src[0]) &&
                    jay_type_size_bits(jay_src_type(I, s)) == 8))) {
 
@@ -246,7 +272,13 @@ propagate_forwards(jay_function *f)
          }
       }
 
-      if (I->op == JAY_OPCODE_CMP && propagate_cmod(f, I, defs)) {
+      if ((I->op == JAY_OPCODE_CMP && propagate_cmod(f, I, defs)) ||
+          (I->op == JAY_OPCODE_SEL && fuse_cmp_dst(I, defs))) {
+
+         /* Null out the op so we don't try to later fuse with the dead instr.
+          * This can happen for cmod+sel chains like "x & y != 0 ? -1 : 0"
+          */
+         I->op = JAY_OPCODE_NOP;
          jay_remove_instruction(I);
       }
    }
@@ -272,6 +304,7 @@ propagate_fsat(jay_inst *I, jay_inst *fsat)
    /* saturate(saturate(x)) = saturate(x) */
    I->saturate |= fsat->saturate;
    I->dst = fsat->dst;
+   I->uniform = fsat->uniform;
    I->cond_flag = fsat->cond_flag;
    I->conditional_mod = fsat->conditional_mod;
    return true;
@@ -364,10 +397,11 @@ propagate_backwards(jay_function *f)
 
       /* Fold UGPR->{GPR, FLAG} and UFLAG->FLAG copies coming out of NIR. */
       if (use->type ==
-             (flag ? JAY_TYPE_U1 : canonicalize_for_bit_compare(I->type)) &&
+             (flag ? JAY_TYPE_U1 : jay_type_rebase(I->type, JAY_TYPE_U)) &&
           I->op != JAY_OPCODE_PHI_DST &&
-          jay_is_null(I->cond_flag) &&
-          !I->predication && !use->predication &&
+          (jay_is_null(I->cond_flag) || !uses[jay_index(I->cond_flag)]) &&
+          !I->predication &&
+          !use->predication &&
           use->op == JAY_OPCODE_MOV &&
           use->dst.file != J_ADDRESS &&
           jay_num_values(use->dst) == jay_num_values(use->src[0]) &&
@@ -377,6 +411,16 @@ propagate_backwards(jay_function *f)
          *(flag ? &I->cond_flag : &I->dst) = use->dst;
          I->uniform = use->uniform;
          jay_remove_instruction(use);
+
+         /* If we are propagating the dst and there is a dead flag, replace it
+          * with another dead flag with the right file to pass validation.
+          */
+         if (!flag && !jay_is_null(I->cond_flag)) {
+            jay_builder b = jay_init_builder(f, jay_before_inst(I));
+            I->cond_flag = jay_alloc_def(&b, I->uniform ? UFLAG : FLAG,
+                                         jay_flag_bits(f), 1);
+         }
+
          continue;
       }
    }

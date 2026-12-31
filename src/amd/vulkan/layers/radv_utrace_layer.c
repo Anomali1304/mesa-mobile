@@ -12,6 +12,7 @@
 #include "radv_query.h"
 #include "radv_tracepoints.h"
 
+#include "vk_command_pool.h"
 #include "vk_common_entrypoints.h"
 
 #include "util/perf/u_trace.h"
@@ -73,7 +74,6 @@ radv_utrace_write_timestamp(struct u_trace *ut, void *cs, void *timestamps, uint
       return false;
 
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
-   const struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_utrace_timestamps_bo *bo = timestamps;
 
    radv_cs_add_buffer(device->ws, cmd_buffer->cs->b, bo->bo);
@@ -81,8 +81,7 @@ radv_utrace_write_timestamp(struct u_trace *ut, void *cs, void *timestamps, uint
    uint64_t va = radv_buffer_get_va(bo->bo) + offset_B;
 
    if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
-      radeon_check_space(device->ws, cmd_buffer->cs->b, 3);
-      ac_emit_sdma_write_timestamp(cmd_buffer->cs->b, pdev->info.sdma_ip_version, va);
+      radv_sdma_write_timestamp(device, cmd_buffer->cs, 1, va, 0);
 
       cmd_buffer->utrace.last_cdw = cmd_buffer->cs->b->cdw;
 
@@ -205,8 +204,15 @@ radv_utrace_copy_buffer(struct u_trace_context *utctx, void *cmdstream, void *_s
 
    radv_meta_begin(cmd_buffer);
 
-   radv_copy_memory(cmd_buffer, radv_buffer_get_va(src->bo) + src_offset, radv_buffer_get_va(dst->bo) + dst_offset,
-                    size_B, radv_get_copy_flags_from_bo(src->bo), radv_get_copy_flags_from_bo(dst->bo));
+   const uint64_t src_va = radv_buffer_get_va(src->bo) + src_offset;
+   const uint64_t dst_va = radv_buffer_get_va(dst->bo) + dst_offset;
+
+   if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
+      radv_sdma_copy_memory(device, cmd_buffer->cs, src_va, dst_va, size_B);
+   } else {
+      radv_copy_memory(cmd_buffer, src_va, dst_va, size_B, radv_get_copy_flags_from_bo(src->bo),
+                       radv_get_copy_flags_from_bo(dst->bo));
+   }
 
    radv_meta_end(cmd_buffer);
 }

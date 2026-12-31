@@ -1267,7 +1267,6 @@ zink_screen_init_compiler(struct zink_screen *screen)
    default_options = {
       .io_options = nir_io_has_intrinsics | nir_io_mediump_is_32bit,
       .lower_scmp = true,
-      .lower_fdph = true,
       .lower_flrp32 = true,
       .lower_fsat = true,
       .lower_hadd = true,
@@ -1401,6 +1400,11 @@ zink_screen_init_compiler(struct zink_screen *screen)
          screen->nir_options.float_mul_add32 |= nir_float_muladd_support_has_ffma;
       if (screen->info.fma_feats.shaderFmaFloat64)
          screen->nir_options.float_mul_add64 |= nir_float_muladd_support_has_ffma;
+   }
+
+   if (screen->info.have_INTEL_shader_integer_functions2) {
+      screen->nir_options.has_imul_32x16 = true;
+      screen->nir_options.has_umul_32x16 = true;
    }
 }
 
@@ -3606,21 +3610,15 @@ zink_shader_spirv_compile(struct zink_screen *screen, struct zink_shader *zs, st
          .shared_addr_format = nir_address_format_32bit_offset,
       };
       struct nir_spirv_specialization *spec = NULL;
-      VkSpecializationInfo sinfo = {0};
-      VkSpecializationMapEntry me[3];
-      uint32_t size[3] = {1,1,1};
       if (!zs->info.workgroup_size[0]) {
-         sinfo.mapEntryCount = 3;
-         sinfo.pMapEntries = &me[0];
-         sinfo.dataSize = sizeof(uint32_t) * 3;
-         sinfo.pData = size;
          uint32_t ids[] = {ZINK_WORKGROUP_SIZE_X, ZINK_WORKGROUP_SIZE_Y, ZINK_WORKGROUP_SIZE_Z};
-         for (int i = 0; i < 3; i++) {
-            me[i].size = sizeof(uint32_t);
-            me[i].constantID = ids[i];
-            me[i].offset = i * sizeof(uint32_t);
+         spec = vtn_alloc_specialization(ARRAY_SIZE(ids));
+         assert(spec);
+         for (unsigned i = 0; i < ARRAY_SIZE(ids); i++) {
+            const uint32_t size = 1;
+            bool ok = vtn_add_specialization_entry(spec, i, ids[i], sizeof(size), &size, false);
+            assert(ok);
          }
-         spec = vk_spec_info_to_nir_spirv(&sinfo);
       }
       nir_shader *nir = spirv_to_nir(spirv->words, spirv->num_words,
                          spec, clamp_stage(&zs->info), "main", &spirv_options,

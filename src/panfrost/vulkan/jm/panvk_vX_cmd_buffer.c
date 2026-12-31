@@ -354,6 +354,7 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
       util_dynarray_append(&batch->jobs, p->job.cpu);
       pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, false, false, 0,
                      p->dep, &p->job, false);
+      batch->overlap_jobs++;
    }
    util_dynarray_clear(&batch->pilots);
    panvk_ubo_gather_close(cmdbuf, batch);
@@ -445,6 +446,19 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
       const struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
       assert(render->fb.layout.sample_count > 0);
       assert(render->fb.layout.tile_size_px > 0);
+
+#if PAN_ARCH == 9
+      for (unsigned i = 0; i < render->fb.layout.rt_count; i++) {
+         const struct panvk_image_view *iviews[] = {
+            render->color_attachments.iviews[i],
+            render->color_attachments.resolve[i].dst_iview,
+         };
+         for (unsigned v = 0; v < ARRAY_SIZE(iviews); v++)
+            batch->frag_writes |=
+               iviews[v] &&
+               iviews[v]->vk.image->tiling == VK_IMAGE_TILING_LINEAR;
+      }
+#endif
 
       const uint8_t sample_count = render->fb.layout.sample_count;
       struct pan_fb_desc_info fbd_info = {
@@ -739,7 +753,6 @@ panvk_alloc_batch(struct panvk_cmd_buffer *cmdbuf)
    }
    batch->jobs = UTIL_DYNARRAY_INIT;
    batch->event_ops = UTIL_DYNARRAY_INIT;
-   batch->sync_epoch = cmdbuf->state.sync_epoch;
 #if PAN_ARCH == 9
    batch->ubo_gather.words = UTIL_DYNARRAY_INIT;
    batch->pilots = UTIL_DYNARRAY_INIT;
@@ -822,43 +835,11 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
    return vk_command_buffer_end(&cmdbuf->vk);
 }
 
-static bool
-panvk_barrier_blocks_overlap(VkPipelineStageFlags2 src,
-                              VkPipelineStageFlags2 dst)
-{
-   const VkPipelineStageFlags2 fragment =
-      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
-      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-   return (src & ~VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) && (dst & ~fragment);
-}
-
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                     const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
-   bool blocks_overlap = false;
-   for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; i++) {
-      const VkMemoryBarrier2 *barrier = &pDependencyInfo->pMemoryBarriers[i];
-      blocks_overlap |= panvk_barrier_blocks_overlap(barrier->srcStageMask,
-                                                      barrier->dstStageMask);
-   }
-   for (uint32_t i = 0; i < pDependencyInfo->bufferMemoryBarrierCount; i++) {
-      const VkBufferMemoryBarrier2 *barrier =
-         &pDependencyInfo->pBufferMemoryBarriers[i];
-      blocks_overlap |= panvk_barrier_blocks_overlap(barrier->srcStageMask,
-                                                      barrier->dstStageMask);
-   }
-   for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
-      const VkImageMemoryBarrier2 *barrier =
-         &pDependencyInfo->pImageMemoryBarriers[i];
-      blocks_overlap |= panvk_barrier_blocks_overlap(barrier->srcStageMask,
-                                                      barrier->dstStageMask);
-   }
-   if (blocks_overlap)
-      cmdbuf->state.sync_epoch++;
 
    /* Caches are flushed/invalidated at batch boundaries for now, nothing to do
     * for memory barriers assuming we implement barriers with the creation of a
@@ -894,7 +875,6 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
    panvk_pool_reset(&cmdbuf->desc_pool);
    panvk_pool_reset(&cmdbuf->tls_pool);
    panvk_pool_reset(&cmdbuf->varying_pool);
-   panvk_cmd_buffer_obj_list_reset(cmdbuf, push_sets);
 
    memset(&cmdbuf->state, 0, sizeof(cmdbuf->state));
 }
@@ -921,7 +901,6 @@ panvk_destroy_cmdbuf(struct vk_command_buffer *vk_cmdbuf)
    panvk_pool_cleanup(&cmdbuf->desc_pool);
    panvk_pool_cleanup(&cmdbuf->tls_pool);
    panvk_pool_cleanup(&cmdbuf->varying_pool);
-   panvk_cmd_buffer_obj_list_cleanup(cmdbuf, push_sets);
    vk_command_buffer_finish(&cmdbuf->vk);
    vk_free(&dev->vk.alloc, cmdbuf);
 }
@@ -954,7 +933,6 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
       return result;
    }
 
-   panvk_cmd_buffer_obj_list_init(cmdbuf, push_sets);
    cmdbuf->vk.dynamic_graphics_state.vi = &cmdbuf->state.gfx.dynamic.vi;
    cmdbuf->vk.dynamic_graphics_state.ms.sample_locations =
       &cmdbuf->state.gfx.dynamic.sl;

@@ -91,6 +91,26 @@ struct panfrost_resource {
    /* The stencil value if constant_stencil is set */
    uint8_t stencil_value;
 
+   /* Depth/stencil attachments of EXT_multisampled_render_to_texture, see
+    * panfrost_batch_msrtt_zs() */
+   struct {
+      /* Has the depth component ever been written? */
+      bool depth_written;
+
+      /* The app reads the contents: always store them */
+      bool keep;
+
+      /* The contents were not stored the last time */
+      bool dropped;
+
+      /* Batches in a row that started by clearing everything */
+      uint8_t cleared;
+
+      /* What to use for dropped contents */
+      float depth;
+      uint8_t stencil;
+   } msrtt_zs;
+
    /* Cached min/max values for index buffers */
    struct pan_minmax_cache *index_cache;
 

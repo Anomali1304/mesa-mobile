@@ -80,7 +80,6 @@ void ac_nir_set_options(const struct ac_compiler_info *info, bool use_llvm,
    options->lower_mul_2x32_64 = true;
    options->lower_iadd_sat = info->gfx_level <= GFX8;
    options->lower_hadd = true;
-   options->lower_mul_32x16 = true;
    options->lower_bfloat16_conversions = true;
    options->has_ldexp = true;
    options->has_bfe = true;
@@ -97,7 +96,7 @@ void ac_nir_set_options(const struct ac_compiler_info *info, bool use_llvm,
    options->has_sudot_4x8_sat = info->has_accelerated_dot_product && info->gfx_level >= GFX11;
    options->has_udot_4x8_sat = info->has_accelerated_dot_product;
    options->has_dot_2x16 = info->has_accelerated_dot_product && info->gfx_level < GFX11;
-   options->has_bfdot2_bfadd = info->gfx_level >= GFX12;
+   options->has_bfdot2_bfadd = info->gfx_level >= GFX12 && info->gfx_level < GFX13;
    options->has_find_msb_rev = true;
    options->has_pack_32_4x8 = true;
    options->has_pack_half_2x16_rtz = true;
@@ -511,10 +510,14 @@ ac_nir_varying_expression_max_cost(nir_shader *producer, nir_shader *consumer)
 }
 
 bool
-ac_nir_optimize_uniform_atomics(nir_shader *nir)
+ac_nir_optimize_uniform_atomics(nir_shader *nir, enum amd_gfx_level gfx_level, unsigned wave_size)
 {
    bool progress = false;
-   NIR_PASS(progress, nir, ac_nir_opt_shared_append);
+
+   /* GFX13 && Wave64 shouldn't use ds_append/ds_consume. */
+   if (gfx_level < GFX13 || wave_size == 32)
+      NIR_PASS(progress, nir, ac_nir_opt_shared_append);
+
    NIR_PASS(progress, nir, nir_opt_uniform_atomics, false);
 
    return progress;

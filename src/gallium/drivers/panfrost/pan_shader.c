@@ -26,6 +26,17 @@
 #include "shader_enums.h"
 
 DEBUG_GET_ONCE_BOOL_OPTION(pan_gl_mirror_offset, "PAN_GL_V9_MIRROR_OFFSET", true)
+DEBUG_GET_ONCE_BOOL_OPTION(pan_gl_early_atest, "PAN_GL_V9_EARLY_ATEST", true)
+
+/* Does the shader do its coverage test right behind the last discard? Then it
+ * needs a variant for alpha-to-coverage (pan_nir_lower_fs_outputs()). */
+static bool
+panfrost_fs_early_atest(const struct panfrost_device *dev,
+                        const nir_shader *nir)
+{
+   return dev->arch == 9 && nir->info.fs.uses_discard &&
+          debug_get_option_pan_gl_early_atest();
+}
 
 static struct panfrost_uncompiled_shader *
 panfrost_alloc_shader(const nir_shader *nir)
@@ -808,6 +819,9 @@ panfrost_shader_compile(struct panfrost_screen *screen,
 
    if (s->info.stage == MESA_SHADER_FRAGMENT) {
       inputs.fragcolor_nr_cbufs = key->fs.nr_cbufs_for_fragcolor;
+      inputs.no_alpha_to_coverage =
+         panfrost_fs_early_atest(dev, uncompiled->nir) &&
+         !key->fs.alpha_to_coverage;
 
       if (key->fs.sprite_coord_enable) {
          NIR_PASS(_, s, nir_lower_texcoord_replace_late,
@@ -1065,6 +1079,9 @@ panfrost_build_fs_key(struct panfrost_context *ctx,
       if (u_reduced_prim(ctx->active_prim) == MESA_PRIM_LINES)
          key->line_smooth = rast->line_smooth;
    }
+
+   if (panfrost_fs_early_atest(dev, nir))
+      key->alpha_to_coverage = ctx->alpha_to_coverage;
 
    if (!key->clip_plane_enable)
       key->vs_varying_layout = uncompiled->vs_varying_layout;
@@ -1755,7 +1772,6 @@ panfrost_create_shader_state(struct pipe_context *pctx,
       /* We need to lower all the copy_deref's introduced by lower_io_to-
        * _temporaries before calling nir_lower_io.
        */
-      NIR_PASS(_, nir, nir_split_var_copies);
       NIR_PASS(_, nir, nir_lower_var_copies);
       NIR_PASS(_, nir, nir_lower_global_vars_to_local);
 
@@ -2033,8 +2049,14 @@ panfrost_get_compute_state_info(struct pipe_context *pipe, void *cso,
    struct panfrost_compiled_shader *cs =
       util_dynarray_begin(&uncompiled->variants);
 
-   info->max_threads = pan_compute_max_thread_count(&dev->kmod.dev->props,
-                                                    cs->info.work_reg_count);
+   struct pan_kmod_dev_props *props = &dev->kmod.dev->props;
+
+   unsigned threads_per_core =
+      pan_compute_max_threads_per_core(props, cs->info.work_reg_count);
+   unsigned max_threads_per_wg = pan_max_threads_per_wg(props);
+   /* max_threads is "per-block", don't exceed the workgroup size */
+   info->max_threads = MIN2(max_threads_per_wg, threads_per_core);
+
    info->private_memory = cs->info.tls_size;
    info->simd_sizes = pan_subgroup_size(dev->arch);
    info->preferred_simd_size = info->simd_sizes;

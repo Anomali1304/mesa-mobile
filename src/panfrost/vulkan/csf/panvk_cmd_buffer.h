@@ -113,6 +113,21 @@ get_tiler_oom_handler_idx(bool has_zs_ext, uint32_t rt_count)
 }
 
 static inline uint32_t
+get_fbd_tag(bool has_zs_ext, uint32_t rt_count)
+{
+#if PAN_ARCH >= 14
+   return 0;
+#else
+   struct mali_framebuffer_pointer_packed tag;
+   pan_pack(&tag, FRAMEBUFFER_POINTER, cfg) {
+      cfg.zs_crc_extension_present = has_zs_ext;
+      cfg.render_target_count = rt_count;
+   }
+   return tag.opaque[0];
+#endif
+}
+
+static inline uint32_t
 get_fbd_size(bool has_zs_ext, uint32_t rt_count)
 {
    assert(rt_count >= 1 && rt_count <= MAX_RTS);
@@ -177,8 +192,10 @@ struct panvk_cs_subqueue_context {
       uint32_t counter;
       /* Base pointer to regular FBD for layer 0 */
       uint64_t layer_fbd_ptr;
-      /* Pointer to scratch FBD used in the event of IR */
+      /* Pointer to scratch FBD used for FIRST|MIDDLE IR. */
       uint64_t ir_scratch_fbd_ptr;
+      /* Base of the LAST pass FBD array. */
+      uint64_t ir_final_fbds;
       /* FBD+DBD+RTDs IR descs to be copied to the scratch FBD when
        * IR is triggered.
        */
@@ -553,7 +570,6 @@ struct panvk_cmd_buffer {
    struct panvk_pool cs_pool;
    struct panvk_pool desc_pool;
    struct panvk_pool tls_pool;
-   struct list_head push_sets;
 
    struct {
       struct u_trace uts[PANVK_SUBQUEUE_COUNT];
@@ -563,6 +579,7 @@ struct panvk_cmd_buffer {
       struct panvk_cmd_graphics_state gfx;
       struct panvk_cmd_compute_state compute;
       struct panvk_push_constant_state push_constants;
+      uint64_t descriptor_buffers[MAX_SETS];
       struct panvk_cs_state cs[PANVK_SUBQUEUE_COUNT];
       struct panvk_tls_state tls;
       bool contains_timestamp_queries;
@@ -874,8 +891,8 @@ panvk_per_arch(calculate_task_axis_and_increment)(
    /* Pick the task_axis and task_increment to maximize thread
     * utilization. */
    const struct pan_kmod_dev_props *props = &phys_dev->kmod.dev->props;
-   const unsigned max_thread_cnt =
-      pan_compute_max_thread_count(props, shader->info.work_reg_count);
+   const unsigned threads_per_core =
+      pan_compute_max_threads_per_core(props, shader->info.work_reg_count);
    const unsigned threads_per_wg = shader->cs.local_size.x *
                                    shader->cs.local_size.y *
                                    shader->cs.local_size.z;
@@ -898,7 +915,7 @@ panvk_per_arch(calculate_task_axis_and_increment)(
     * smaller threads_per_task such that cores can be more fairly shared among
     * the clients.
     */
-   threads_per_task = DIV_ROUND_UP(max_thread_cnt, props->max_tasks_per_core);
+   threads_per_task = DIV_ROUND_UP(threads_per_core, props->max_tasks_per_core);
 
    wgs_per_task = threads_per_task / threads_per_wg;
    wgs_per_task = CLAMP(wgs_per_task, 1, wgs_per_core);

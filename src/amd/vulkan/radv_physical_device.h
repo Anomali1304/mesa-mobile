@@ -127,6 +127,9 @@ struct radv_physical_device {
    /* Whether to inline the compute dispatch size in user sgprs. */
    bool load_grid_size_from_user_sgpr;
 
+   /* Whether DGC can use PKT3_EXECUTE_INDIRECT_V2 instead of the compute shader path. */
+   bool use_dgc_eiv2;
+
    /* Number of threads per wave. */
    uint8_t ps_wave_size;
    uint8_t cs_wave_size;
@@ -242,7 +245,17 @@ static inline bool
 radv_has_shader_buffer_float_minmax(const struct radv_physical_device *pdev, unsigned bitsize)
 {
    return (pdev->info.gfx_level <= GFX7 && !pdev->use_llvm) || pdev->info.gfx_level == GFX10 ||
-          pdev->info.gfx_level == GFX10_3 || (pdev->info.gfx_level >= GFX11 && bitsize == 32);
+          pdev->info.gfx_level == GFX10_3 || (pdev->info.gfx_level >= GFX11 && bitsize == 32) ||
+          pdev->info.gfx_level >= GFX13;
+}
+
+static inline bool
+radv_use_vm_pad_1page(const struct radv_physical_device *pdev)
+{
+   const struct radv_instance *instance = radv_physical_device_instance(pdev);
+
+   return (pdev->info.compiler_info.has_smem_oob_access_bug && !RADV_DEBUG(instance, NO_SMEM_MITIGATION)) ||
+          pdev->info.has_smem_partial_oob_access_bug;
 }
 
 static inline bool
@@ -285,6 +298,8 @@ VkResult create_drm_physical_device(struct vk_instance *vk_instance, struct _drm
 void radv_physical_device_destroy(struct vk_physical_device *vk_pdev);
 
 bool radv_graphics_queue_enabled(const struct radv_physical_device *pdev);
+
+bool radv_emulated_graphics_queue_enabled(const struct radv_physical_device *pdev);
 
 bool radv_transfer_queue_enabled(const struct radv_physical_device *pdev);
 

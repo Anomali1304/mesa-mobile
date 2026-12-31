@@ -71,6 +71,8 @@ enum ENUM_PACKED etna_feature {
    ETNA_FEATURE_DEC400,
    ETNA_FEATURE_VIP_V7,
    ETNA_FEATURE_NN_XYDP0,
+   ETNA_FEATURE_NN_FLOAT_POST_MULT,
+   ETNA_FEATURE_TP_BFLOAT16,
    ETNA_FEATURE_YUV420_TILER,
    ETNA_FEATURE_MSAA_FRAGMENT_OPERATION,
    ETNA_FEATURE_S8,
@@ -95,10 +97,12 @@ struct etna_core_gpu_info {
    unsigned vertex_output_buffer_size; /* size of vertex shader output buffer */
    unsigned vertex_cache_size;         /* size of a cached vertex (?) */
    unsigned shader_core_count;         /* number of shader cores */
+   unsigned thread_count;              /* number of hardware threads */
    unsigned stream_count;              /* number of vertex streams */
    unsigned max_registers;             /* maximum number of registers */
    unsigned pixel_pipes;               /* available pixel pipes */
    unsigned max_varyings;              /* maximum number of varyings */
+   unsigned num_rts;                   /* number of render targets */
    unsigned num_constants;             /* number of constants */
    unsigned result_window_max_size;    /* maximum size of the vertex shader result window */
    unsigned usc_size;                  /* size of the unified shader cache in KB */

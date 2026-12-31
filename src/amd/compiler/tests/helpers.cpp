@@ -78,6 +78,8 @@ get_family(enum amd_gfx_level gfx_level, enum radeon_family family)
       case GFX11_5: return CHIP_STRIX_HALO;
       case GFX11_7: return CHIP_GFX1170;
       case GFX12: return CHIP_GFX1201;
+      case GFX12_1: return CHIP_GFX1210;
+      case GFX13: return CHIP_GFX1310;
       default: return CHIP_UNKNOWN;
       }
    }
@@ -107,13 +109,8 @@ create_program(enum amd_gfx_level gfx_level, Stage stage, unsigned wave_size,
    program->workgroup_size = UINT_MAX;
    calc_min_waves(program.get());
 
-   program->debug.func = nullptr;
-   program->debug.private_data = nullptr;
-
    program->debug.output = output;
    program->debug.shorten_messages = true;
-   program->debug.func = nullptr;
-   program->debug.private_data = nullptr;
 
    Block* block = program->create_and_insert_block();
    block->kind = block_kind_top_level;
@@ -429,8 +426,6 @@ finish_isel_test(enum ac_hw_stage hw_stage, unsigned wave_size)
    nir_lower_continue_constructs(nb->shader);
 
    program.reset(new Program);
-   program->debug.func = nullptr;
-   program->debug.private_data = nullptr;
 
    ac_shader_args args = {};
 
@@ -719,6 +714,8 @@ get_vk_device(enum amd_gfx_level gfx_level)
    case GFX10_3: family = CHIP_NAVI21; break;
    case GFX11: family = CHIP_NAVI31; break;
    case GFX12: family = CHIP_GFX1201; break;
+   case GFX12_1: family = CHIP_GFX1210; break;
+   case GFX13: family = CHIP_GFX1310; break;
    default: family = CHIP_UNKNOWN; break;
    }
    return get_vk_device(family);

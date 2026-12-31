@@ -644,6 +644,25 @@ static const struct ac_modifier_options radv_modifier_options = {
    .dcc_retile = true,
 };
 
+static const struct ac_modifier_options radv_modifier_options_hide_bit31 = {
+   .dcc = true,
+   .dcc_retile = true,
+   .wa_hide_bit31 = true,
+};
+
+bool
+radv_get_supported_modifiers(const struct radv_physical_device *pdev, VkFormat vkformat, unsigned *mod_count,
+                             uint64_t *mods)
+{
+   const struct ac_modifier_options *options = &radv_modifier_options;
+
+   if (pdev->drirc.debug.hide_modifiers_bit31)
+      options = &radv_modifier_options_hide_bit31;
+
+   return ac_get_supported_modifiers(&pdev->info, options, radv_format_to_pipe_format(vkformat),
+                                     mod_count, mods);
+}
+
 static VkFormatFeatureFlags2
 radv_get_modifier_flags(struct radv_physical_device *pdev, VkFormat format, uint64_t modifier,
                         const VkFormatProperties3 *props)
@@ -709,8 +728,7 @@ radv_list_drm_format_modifiers(struct radv_physical_device *pdev, VkFormat forma
    VK_OUTARRAY_MAKE_TYPED(VkDrmFormatModifierPropertiesEXT, out, mod_list->pDrmFormatModifierProperties,
                           &mod_list->drmFormatModifierCount);
 
-   ac_get_supported_modifiers(&pdev->info, &radv_modifier_options, radv_format_to_pipe_format(format), &mod_count,
-                              NULL);
+   radv_get_supported_modifiers(pdev, format, &mod_count, NULL);
 
    uint64_t *mods = malloc(mod_count * sizeof(uint64_t));
    if (!mods) {
@@ -718,8 +736,7 @@ radv_list_drm_format_modifiers(struct radv_physical_device *pdev, VkFormat forma
       mod_list->drmFormatModifierCount = 0;
       return;
    }
-   ac_get_supported_modifiers(&pdev->info, &radv_modifier_options, radv_format_to_pipe_format(format), &mod_count,
-                              mods);
+   radv_get_supported_modifiers(pdev, format, &mod_count, mods);
 
    for (unsigned i = 0; i < mod_count; ++i) {
       VkFormatFeatureFlags2 features = radv_get_modifier_flags(pdev, format, mods[i], format_props);
@@ -766,8 +783,7 @@ radv_list_drm_format_modifiers_2(struct radv_physical_device *pdev, VkFormat for
    VK_OUTARRAY_MAKE_TYPED(VkDrmFormatModifierProperties2EXT, out, mod_list->pDrmFormatModifierProperties,
                           &mod_list->drmFormatModifierCount);
 
-   ac_get_supported_modifiers(&pdev->info, &radv_modifier_options, radv_format_to_pipe_format(format), &mod_count,
-                              NULL);
+   radv_get_supported_modifiers(pdev, format, &mod_count, NULL);
 
    uint64_t *mods = malloc(mod_count * sizeof(uint64_t));
    if (!mods) {
@@ -775,8 +791,7 @@ radv_list_drm_format_modifiers_2(struct radv_physical_device *pdev, VkFormat for
       mod_list->drmFormatModifierCount = 0;
       return;
    }
-   ac_get_supported_modifiers(&pdev->info, &radv_modifier_options, radv_format_to_pipe_format(format), &mod_count,
-                              mods);
+   radv_get_supported_modifiers(pdev, format, &mod_count, mods);
 
    for (unsigned i = 0; i < mod_count; ++i) {
       VkFormatFeatureFlags2 features = radv_get_modifier_flags(pdev, format, mods[i], format_props);
@@ -1409,6 +1424,10 @@ fill_sparse_image_format_properties(struct radv_physical_device *pdev, VkImageTy
    if (pdev->info.gfx_level < GFX9)
       prop->flags |= VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT;
 
+   /* Indicate that mip levels whose size is unaligned are placed in the mip tail. */
+   if (!pdev->info.has_sparse_unaligned_mip_size)
+      prop->flags |= VK_SPARSE_IMAGE_FORMAT_ALIGNED_MIP_SIZE_BIT;
+
    unsigned w, h;
    unsigned d = 1;
    if (type == VK_IMAGE_TYPE_3D) {
@@ -1534,7 +1553,7 @@ radv_GetDeviceImageSparseMemoryRequirements(VkDevice device, const VkDeviceImage
                                             uint32_t *pSparseMemoryRequirementCount,
                                             VkSparseImageMemoryRequirements2 *pSparseMemoryRequirements)
 {
-   UNUSED VkResult result;
+   VkResult result;
    VkImage image;
 
    /* Determining the image size/alignment require to create a surface, which isn't really possible
@@ -1542,7 +1561,10 @@ radv_GetDeviceImageSparseMemoryRequirements(VkDevice device, const VkDeviceImage
     */
    result =
       radv_image_create(device, &(struct radv_image_create_info){.vk_info = pInfo->pCreateInfo}, NULL, &image, true);
-   assert(result == VK_SUCCESS);
+   if (result != VK_SUCCESS) {
+      *pSparseMemoryRequirementCount = 0;
+      return;
+   }
 
    VkImageSparseMemoryRequirementsInfo2 info2 = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2,

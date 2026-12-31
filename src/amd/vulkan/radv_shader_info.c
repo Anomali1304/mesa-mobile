@@ -821,29 +821,35 @@ calc_mesh_workgroup_size(const struct radv_compiler_info *compiler_info, const n
 }
 
 bool
-radv_force_disable_vrs(enum amd_gfx_level gfx_level, const struct nir_shader *nir,
+radv_force_disable_vrs(const struct radv_compiler_info *compiler_info, const struct nir_shader *nir,
                        const struct radv_graphics_state_key *gfx_state)
 {
    /* Disable VRS in these cases:
     *
-    * - if the fragment shader reads gl_SampleMaskIn or writes gl_SampleMask because we expose
-    *   fragmentShadingRateWithShaderSampleMask = VK_FALSE because the SAMPLE_COVERAGE PS VGPR only contains a
-    *   16-bit sample coverage mask, which isn't enough for 8xMSAA and 2x2 coarse shading (we no longer support
-    *   8xMSAA, so we could allow gl_SampleMaskIn with VRS now).
+    * - if the fragment shader reads gl_SampleMaskIn or writes gl_SampleMask and has_vrs_ds_export_bug = true.
+    *   fragmentShadingRateWithShaderSampleMask is set to VK_FALSE when has_vrs_ds_export_bug is present
+    *   because the hardware doesn't properly encode the VRS pixel as part of the SAMPLE_COVERAGE PS VGPR.
     * - on GFX10.3, if the fragment shader requests a fragment interlock execution mode even if the ordered
     *   section was optimized out, to consistently implement fragmentShadingRateWithFragmentShaderInterlock =
     *   VK_FALSE.
     */
+
+   const bool supports_vrs_with_sample_mask =
+      !gfx_state->has_vrs_ds_export_bug ||
+      !(nir->info.fs.sample_mask_in_declared || nir->info.fs.sample_mask_out_declared);
+
    return gfx_state->ms.sample_shading_enable || nir->info.fs.uses_sample_shading ||
-          nir->info.fs.sample_mask_in_declared || nir->info.fs.sample_mask_out_declared ||
-          (gfx_level == GFX10_3 && (nir->info.fs.sample_interlock_ordered || nir->info.fs.sample_interlock_unordered ||
-                                    nir->info.fs.pixel_interlock_ordered || nir->info.fs.pixel_interlock_unordered));
+          !supports_vrs_with_sample_mask ||
+          (compiler_info->ac->gfx_level == GFX10_3 && (nir->info.fs.sample_interlock_ordered ||
+                                    nir->info.fs.sample_interlock_unordered || nir->info.fs.pixel_interlock_ordered ||
+                                    nir->info.fs.pixel_interlock_unordered));
 }
 
 static void
-gather_shader_info_fs(enum amd_gfx_level gfx_level, const nir_shader *nir,
+gather_shader_info_fs(const struct radv_compiler_info *compiler_info, const nir_shader *nir,
                       const struct radv_graphics_state_key *gfx_state, struct radv_shader_info *info)
 {
+   enum amd_gfx_level gfx_level = compiler_info->ac->gfx_level;
    info->ps.num_inputs = util_bitcount64(nir->info.inputs_read);
    info->ps.can_discard = nir->info.fs.uses_discard;
    info->ps.early_fragment_test =
@@ -877,7 +883,7 @@ gather_shader_info_fs(enum amd_gfx_level gfx_level, const nir_shader *nir,
    info->ps.allow_flat_shading =
       !(uses_persp_or_linear_interp || info->ps.needs_sample_positions || info->ps.reads_frag_shading_rate ||
         info->ps.writes_memory || nir->info.fs.needs_coarse_quad_helper_invocations ||
-        info->ps.needs_poly_line_smooth_coverage ||
+        info->ps.needs_poly_line_smooth_coverage || info->ps.reads_fully_covered ||
         BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_XY) ||
         BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_Z) ||
         BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_W_RCP) ||
@@ -915,7 +921,7 @@ gather_shader_info_fs(enum amd_gfx_level gfx_level, const nir_shader *nir,
       info->ps.min_sample_shading = gfx_state->ms.min_sample_shading;
    }
 
-   info->ps.spi_ps_input_ena = radv_compute_spi_ps_input(gfx_level, gfx_state, info);
+   info->ps.spi_ps_input_ena = radv_compute_spi_ps_input(compiler_info, gfx_state, info);
    info->ps.spi_ps_input_addr = info->ps.spi_ps_input_ena;
    if (gfx_level >= GFX12) {
       /* Only SPI_PS_INPUT_ENA has this bit on GFX12. */
@@ -952,7 +958,14 @@ gather_shader_info_fs(enum amd_gfx_level gfx_level, const nir_shader *nir,
    }
 
    if (gfx_level >= GFX10_3) {
-      info->ps.force_disable_vrs = radv_force_disable_vrs(gfx_level, nir, gfx_state);
+      info->ps.force_disable_vrs = radv_force_disable_vrs(compiler_info, nir, gfx_state);
+
+      /* Disallow force_vrs when using sample mask or fully covered, as the hardware's sample coverage
+       * and shader rate won't have the correct value.
+       */
+      bool disallow_due_to_sample_coverage =
+         !gfx_state->has_vrs_ds_export_bug &&
+            (nir->info.fs.sample_mask_in_declared || nir->info.fs.sample_mask_out_declared);
 
       /* Do not enable if the PS uses gl_FragCoord because it breaks postprocessing in some games. */
       info->ps.disallow_force_vrs_per_vertex =
@@ -960,7 +973,9 @@ gather_shader_info_fs(enum amd_gfx_level gfx_level, const nir_shader *nir,
          (info->ps.can_discard || BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_XY) ||
           BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_Z) ||
           BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_W_RCP) ||
-          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_PIXEL_COORD));
+          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_PIXEL_COORD) ||
+          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FULLY_COVERED) ||
+          disallow_due_to_sample_coverage);
    }
 }
 
@@ -980,6 +995,8 @@ static void
 gather_shader_info_task(const struct radv_compiler_info *compiler_info, const nir_shader *nir,
                         const struct radv_shader_stage_key *stage_key, struct radv_shader_info *info)
 {
+   info->ms.task_payload_size = nir->info.task_payload_size;
+
    /* Task shaders always need these for the I/O lowering even if the API shader doesn't actually
     * use them.
     */
@@ -1161,8 +1178,11 @@ radv_nir_shader_info_pass(const struct radv_compiler_info *compiler_info, const 
 
    if (nir->info.stage == MESA_SHADER_COMPUTE || nir->info.stage == MESA_SHADER_TASK ||
        nir->info.stage == MESA_SHADER_MESH) {
-      for (int i = 0; i < 3; ++i)
-         info->cs.block_size[i] = nir->info.workgroup_size[i];
+      info->cs.has_variable_block_size = nir->info.workgroup_size_variable;
+      if (!nir->info.workgroup_size_variable) {
+         for (int i = 0; i < 3; ++i)
+            info->cs.block_size[i] = nir->info.workgroup_size[i];
+      }
    }
 
    info->user_data_0 = radv_get_user_data_0(compiler_info->ac->gfx_level, info);
@@ -1178,7 +1198,7 @@ radv_nir_shader_info_pass(const struct radv_compiler_info *compiler_info, const 
       gather_shader_info_task(compiler_info, nir, stage_key, info);
       break;
    case MESA_SHADER_FRAGMENT:
-      gather_shader_info_fs(compiler_info->ac->gfx_level, nir, gfx_state, info);
+      gather_shader_info_fs(compiler_info, nir, gfx_state, info);
       /* Input attachment reads only need to be redirected if MSRTSS is enabled. */
       info->ps.reads_msrtss_inputs &= compiler_info->key.msrtss;
       break;
@@ -1212,7 +1232,8 @@ radv_nir_shader_info_pass(const struct radv_compiler_info *compiler_info, const 
    switch (nir->info.stage) {
    case MESA_SHADER_COMPUTE:
    case MESA_SHADER_TASK:
-      info->workgroup_size = ac_compute_cs_workgroup_size(nir->info.workgroup_size, false, UINT32_MAX);
+      info->workgroup_size = ac_compute_cs_workgroup_size(nir->info.workgroup_size, nir->info.workgroup_size_variable,
+                                                          nir->info.cs.num_invocations_per_variable_workgroup);
 
       /* Allow the compiler to assume that the shader always has full subgroups,
        * meaning that the initial EXEC mask is -1 in all waves (all lanes enabled).

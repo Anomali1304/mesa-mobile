@@ -170,6 +170,7 @@ fi
 # shellcheck disable=2206
 meson_subprojects=(
   perfetto-sdk
+  devdriver
   syn-2-rs
   paste-1-rs
   pest-2-rs
@@ -180,29 +181,26 @@ meson_subprojects=(
   rustc-hash-2-rs
   indexmap-2-rs
   bitflags-2-rs
-  cfg-if-1-rs
   equivalent-1-rs
-  errno-0.3-rs
   hashbrown-0.14-rs
   indexmap-2-rs
-  libc-0.2-rs
-  log-0.4-rs
   once_cell-1-rs
   proc-macro2-1-rs
   quote-1-rs
-  remain-0.2-rs
-  rustix-1-rs
-  thiserror-2-rs
-  thiserror-impl-2-rs
   ucd-trie-0.1-rs
   unicode-ident-1-rs
   venus-protocol
   xml-rs
-  zerocopy-derive-0.8-rs
   ${FORCE_FALLBACK_FOR:-}
 )
 
 section_switch meson-configure "meson: configure"
+
+if [[ "$OSTYPE" == "darwin"* ]]; then
+  FATAL_LINK_WARNINGS="-Wl,-fatal_warnings -Wl,-no_warn_duplicate_libraries"
+else
+  FATAL_LINK_WARNINGS=-Wl,--fatal-warnings
+fi
 
 rm -rf _build
 # shellcheck disable=SC2046
@@ -217,9 +215,9 @@ meson setup _build \
       -D buildtype=${BUILDTYPE:?} \
       -D build-tests=${RUN_MESON_TESTS} \
       -D c_args="$(echo -n $C_ARGS)" \
-      -D c_link_args="$(echo -n $C_LINK_ARGS) -Wl,--fatal-warnings" \
+      -D c_link_args="$(echo -n $C_LINK_ARGS) ${FATAL_LINK_WARNINGS}" \
       -D cpp_args="$(echo -n $CPP_ARGS)" \
-      -D cpp_link_args="$(echo -n $CPP_LINK_ARGS) -Wl,--fatal-warnings" \
+      -D cpp_link_args="$(echo -n $CPP_LINK_ARGS) ${FATAL_LINK_WARNINGS}" \
       -D enable-glcpp-tests=false \
       -D libunwind=${UNWIND} \
       ${DRI_LOADERS} \

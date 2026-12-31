@@ -123,10 +123,13 @@ int fd_fence_wait(struct fd_fence *f);
 #define FD_BO_CACHED_COHERENT     BITSET_BIT(0) /* Default caching is WRITECOMBINE */
 #define FD_BO_GPUREADONLY         BITSET_BIT(1)
 #define FD_BO_NOMAP               BITSET_BIT(2) /* Hint that the bo will not be mmap'd */
+#define FD_BO_NO_VMA              BITSET_BIT(3)
 
 /* Hint that the bo will be exported/shared: */
 #define FD_BO_SHARED              BITSET_BIT(4)
 #define FD_BO_SCANOUT             BITSET_BIT(5)
+
+#define FD_BO_NO_32B_ROLLOVER      BITSET_BIT(6)
 
 /* internal bo flags: */
 #define _FD_BO_NOSYNC             BITSET_BIT(7) /* Avoid userspace fencing on control buffers */
@@ -180,6 +183,12 @@ enum fd_version {
    FD_VERSION_VA_SIZE = 9,
 };
 enum fd_version fd_device_version(struct fd_device *dev);
+bool fd_device_get_va_range(struct fd_device *dev, uint64_t *start,
+                            uint64_t *end);
+bool fd_device_reserve_iova(struct fd_device *dev, uint64_t start,
+                            uint64_t size);
+void fd_device_release_iova(struct fd_device *dev, uint64_t start,
+                            uint64_t size);
 void fd_device_disable_explicit_sync_heuristic(struct fd_device *dev);
 
 bool fd_has_syncobj(struct fd_device *dev);
@@ -270,7 +279,7 @@ fd_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags, const char *fmt,
 {
    struct fd_bo *bo = _fd_bo_new(dev, size, flags);
 #ifndef NDEBUG
-   if (fmt) {
+   if (bo && fmt) {
       va_list ap;
       va_start(ap, fmt);
       _fd_bo_set_name(bo, fmt, ap);
@@ -285,6 +294,7 @@ struct fd_bo *fd_bo_from_handle(struct fd_device *dev, uint32_t handle,
 struct fd_bo *fd_bo_from_name(struct fd_device *dev, uint32_t name);
 struct fd_bo *fd_bo_from_dmabuf(struct fd_device *dev, int fd);
 void fd_bo_mark_for_dump(struct fd_bo *bo);
+int fd_bo_set_iova(struct fd_bo *bo, uint64_t iova);
 
 static inline uint64_t
 fd_bo_get_iova(struct fd_bo *bo)

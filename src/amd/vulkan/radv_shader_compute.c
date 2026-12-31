@@ -12,6 +12,7 @@
 #include "nir/nir.h"
 #include "radv_device.h"
 #include "radv_physical_device.h"
+#include "radv_pipeline_cache.h"
 #include "radv_shader.h"
 #include "radv_shader_args.h"
 
@@ -21,19 +22,13 @@
 static uint32_t
 radv_get_compute_resource_limits(const struct radv_physical_device *pdev, const struct radv_shader_info *info)
 {
-   unsigned threads_per_threadgroup;
-   unsigned threadgroups_per_cu = 1;
-   unsigned waves_per_threadgroup;
+   unsigned waves_per_workgroup;
    unsigned max_waves_per_sh = 0;
 
    /* Calculate best compute resource limits. */
-   threads_per_threadgroup = info->cs.block_size[0] * info->cs.block_size[1] * info->cs.block_size[2];
-   waves_per_threadgroup = DIV_ROUND_UP(threads_per_threadgroup, info->wave_size);
+   waves_per_workgroup = DIV_ROUND_UP(info->workgroup_size, info->wave_size);
 
-   if (pdev->info.gfx_level >= GFX10 && waves_per_threadgroup == 1)
-      threadgroups_per_cu = 2;
-
-   return ac_get_compute_resource_limits(&pdev->info, waves_per_threadgroup, max_waves_per_sh, threadgroups_per_cu);
+   return ac_get_compute_resource_limits(&pdev->info, waves_per_workgroup, max_waves_per_sh);
 }
 
 void
@@ -67,9 +62,9 @@ radv_get_compute_shader_metadata(const struct radv_device *device, const struct 
    metadata->cs_state_sgpr = radv_get_user_sgpr(cs, AC_UD_CS_STATE);
 }
 
-struct radv_shader_binary *
-radv_compile_cs(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *cs_stage, bool is_internal,
-                struct radv_shader_debug_info *dbg)
+static struct radv_shader_binary *
+radv_compute_shader_compile(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *cs_stage,
+                            bool is_internal, struct radv_shader_debug_info *dbg)
 {
 
    /* Compile SPIR-V shader to NIR. */
@@ -129,6 +124,25 @@ radv_compile_cs(const struct radv_compiler_info *compiler_info, struct radv_shad
    return cs_binary;
 }
 
+struct radv_shader *
+radv_compute_shader_create(struct radv_device *device, struct vk_pipeline_cache *cache,
+                           struct radv_shader_stage *cs_stage, bool skip_cache, bool is_internal)
+{
+   const struct radv_compiler_info *compiler_info = &device->compiler_info;
+   struct radv_shader_debug_info cs_dbg = {0};
+   struct radv_shader_binary *cs_binary;
+   struct radv_shader *cs_shader;
+
+   cs_binary = radv_compute_shader_compile(compiler_info, cs_stage, is_internal, &cs_dbg);
+   if (!cs_binary)
+      return NULL;
+
+   cs_shader = radv_shader_create(device, cache, cs_binary, skip_cache, &cs_dbg);
+
+   free(cs_binary);
+   return cs_shader;
+}
+
 void
 radv_precompute_registers_hw_cs(struct radv_device *device, struct radv_shader *shader)
 {
@@ -137,17 +151,20 @@ radv_precompute_registers_hw_cs(struct radv_device *device, struct radv_shader *
    struct radv_shader_regs *regs = &shader->regs;
 
    regs->cs.compute_resource_limits = radv_get_compute_resource_limits(pdev, info);
-   if (pdev->info.gfx_level >= GFX12) {
-      regs->cs.compute_num_thread_x = S_00B81C_NUM_THREAD_FULL_GFX12(info->cs.block_size[0]);
-      regs->cs.compute_num_thread_y = S_00B820_NUM_THREAD_FULL_GFX12(info->cs.block_size[1]);
 
-      if (info->cs.derivative_group == DERIVATIVE_GROUP_QUADS) {
-         regs->cs.compute_num_thread_x |= S_00B81C_INTERLEAVE_BITS_X(1);
-         regs->cs.compute_num_thread_y |= S_00B820_INTERLEAVE_BITS_Y(1);
+   if (!info->cs.has_variable_block_size) {
+      if (pdev->info.gfx_level >= GFX12) {
+         regs->cs.compute_num_thread_x = S_00B81C_NUM_THREAD_FULL_GFX12(info->cs.block_size[0]);
+         regs->cs.compute_num_thread_y = S_00B820_NUM_THREAD_FULL_GFX12(info->cs.block_size[1]);
+
+         if (info->cs.derivative_group == DERIVATIVE_GROUP_QUADS) {
+            regs->cs.compute_num_thread_x |= S_00B81C_INTERLEAVE_BITS_X(1);
+            regs->cs.compute_num_thread_y |= S_00B820_INTERLEAVE_BITS_Y(1);
+         }
+      } else {
+         regs->cs.compute_num_thread_x = S_00B81C_NUM_THREAD_FULL_GFX6(info->cs.block_size[0]);
+         regs->cs.compute_num_thread_y = S_00B820_NUM_THREAD_FULL_GFX6(info->cs.block_size[1]);
       }
-   } else {
-      regs->cs.compute_num_thread_x = S_00B81C_NUM_THREAD_FULL_GFX6(info->cs.block_size[0]);
-      regs->cs.compute_num_thread_y = S_00B820_NUM_THREAD_FULL_GFX6(info->cs.block_size[1]);
+      regs->cs.compute_num_thread_z = S_00B824_NUM_THREAD_FULL(info->cs.block_size[2]);
    }
-   regs->cs.compute_num_thread_z = S_00B824_NUM_THREAD_FULL(info->cs.block_size[2]);
 }

@@ -116,6 +116,16 @@ panfrost_bind_blend_state(struct pipe_context *pipe, void *cso)
    struct panfrost_context *ctx = pan_context(pipe);
    ctx->blend = cso;
    ctx->dirty |= PAN_DIRTY_BLEND;
+
+   /* Fragment shaders are compiled for one or the other */
+   const bool alpha_to_coverage =
+      ctx->blend && ctx->blend->base.alpha_to_coverage;
+   if (ctx->alpha_to_coverage != alpha_to_coverage) {
+      ctx->alpha_to_coverage = alpha_to_coverage;
+      ctx->dirty |= PAN_DIRTY_TLS_SIZE;
+      ctx->dirty_shader[MESA_SHADER_FRAGMENT] |= PAN_DIRTY_STAGE_SHADER;
+      panfrost_update_shader_variant(ctx, MESA_SHADER_FRAGMENT);
+   }
 }
 
 static void
@@ -432,8 +442,11 @@ panfrost_set_framebuffer_state(struct pipe_context *pctx,
    for (unsigned i = 0; i < ctx->pipe_framebuffer.nr_cbufs; ++i) {
       struct pipe_surface *surf = &ctx->pipe_framebuffer.cbufs[i];
 
-      /* A YUV render target is RGBA8 with (Y, U, V) in the tile buffer. Treat it as that everywhere, the write-back makes it YUV:
-       * see panfrost_batch_to_fb_info().
+      /* A YUV render target is RGBA8 with (Y, U, V) in the tile buffer. Treat
+       * it as that everywhere (fixed-function blending included), the
+       * write-back makes it YUV: see panfrost_batch_to_fb_info(). Upstream
+       * lowers the surface format to R8_G8B8_420 here instead, which takes
+       * blend shaders and has no answer for other layouts.
        */
       if (surf->texture && util_format_is_yuv(surf->format)) {
          struct panfrost_resource *rsrc = pan_resource(surf->texture);

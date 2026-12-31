@@ -100,7 +100,12 @@ import_bo_from_handle(struct fd_device *dev, uint32_t size, uint32_t handle)
 
    simple_mtx_assert_locked(&table_lock);
 
-   bo = dev->funcs->bo_from_handle(dev, size, handle);
+   size = align(size, os_page_size);
+   if (size)
+      bo = dev->funcs->bo_from_handle(dev, size, handle);
+   else
+      bo = NULL;
+
    if (!bo) {
       struct drm_gem_close req = {
          .handle = handle,
@@ -137,9 +142,13 @@ bo_new(struct fd_device *dev, uint32_t size, uint32_t flags,
    if ((flags & FD_BO_CACHED_COHERENT) && !dev->has_cached_coherent)
       flags &= ~FD_BO_CACHED_COHERENT;
 
-   bo = fd_bo_cache_alloc(cache, &size, flags);
-   if (bo)
-      return bo;
+   size = align(size, os_page_size);
+
+   if (!(flags & FD_BO_NO_VMA)) {
+      bo = fd_bo_cache_alloc(cache, &size, flags);
+      if (bo)
+         return bo;
+   }
 
    bo = dev->funcs->bo_new(dev, size, flags);
    if (!bo)
@@ -162,7 +171,7 @@ _fd_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags)
 {
    struct fd_bo *bo = bo_new(dev, size, flags, &dev->bo_cache);
    if (bo)
-      bo->bo_reuse = BO_CACHE;
+      bo->bo_reuse = (flags & FD_BO_NO_VMA) ? NO_CACHE : BO_CACHE;
    return bo;
 }
 
@@ -199,6 +208,20 @@ fd_bo_from_handle(struct fd_device *dev, uint32_t handle, uint32_t size)
    bo = lookup_bo(dev->handle_table, handle);
    if (bo)
       goto out_unlock;
+
+   if (!size) {
+      int fd;
+
+      if (drmPrimeHandleToFD(dev->fd, handle, DRM_CLOEXEC, &fd))
+         goto out_unlock;
+
+      off_t dmabuf_size = lseek(fd, 0, SEEK_END);
+      close(fd);
+      if (dmabuf_size <= 0 || dmabuf_size > UINT32_MAX)
+         goto out_unlock;
+
+      size = dmabuf_size;
+   }
 
    bo = import_bo_from_handle(dev, size, handle);
 
@@ -276,6 +299,7 @@ fd_bo_from_name(struct fd_device *dev, uint32_t name)
    };
    struct fd_bo *bo;
 
+restart:
    simple_mtx_lock(&table_lock);
 
    /* check name table first, to see if bo is already open: */
@@ -283,7 +307,6 @@ fd_bo_from_name(struct fd_device *dev, uint32_t name)
    if (bo)
       goto out_unlock;
 
-restart:
    if (drmIoctl(dev->fd, DRM_IOCTL_GEM_OPEN, &req)) {
       ERROR_MSG("gem-open failed: %s", strerror(errno));
       goto out_unlock;
@@ -306,6 +329,24 @@ out_unlock:
       goto restart;
 
    return bo;
+}
+
+int
+fd_bo_set_iova(struct fd_bo *bo, uint64_t iova)
+{
+   if (!bo->funcs->set_iova)
+      return -ENOSYS;
+
+   /* The GPU may still be accessing the bo through its current iova, so
+    * wait for the bo to be idle before the iova is changed:
+    */
+   if (!iova) {
+      int ret = fd_bo_cpu_prep(bo, NULL, FD_BO_PREP_READ | FD_BO_PREP_WRITE);
+      if (ret)
+         return ret;
+   }
+
+   return bo->funcs->set_iova(bo, iova);
 }
 
 void

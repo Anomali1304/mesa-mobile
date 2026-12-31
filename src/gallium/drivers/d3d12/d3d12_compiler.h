@@ -36,6 +36,7 @@
 #include "compiler/shader_info.h"
 
 #include "nir.h"
+#include "util/mesa-blake3.h"
 
 struct pipe_screen;
 struct d3d12_context;
@@ -159,6 +160,7 @@ struct d3d12_shader_key {
       struct {
          unsigned tcs_vertices_out;
          uint32_t prev_patch_outputs;
+         blake3_hash prev_tcs_out_sig;
       } ds;
 
       union {
@@ -171,6 +173,7 @@ struct d3d12_shader_key {
             unsigned manual_depth_range : 1;
             unsigned remap_front_facing : 1;
             unsigned multisample_disabled : 1;
+            unsigned quad_primitive_id : 1;
          };
          unsigned short all;
       } fs;
@@ -213,6 +216,7 @@ struct d3d12_shader {
    } srv_bindings[PIPE_MAX_SHADER_SAMPLER_VIEWS];
    uint32_t begin_srv_binding;
    uint32_t end_srv_binding;
+   bool has_samplers;
 
    /* Images and SSBOs are never sparse */
    struct {
@@ -265,9 +269,12 @@ struct d3d12_shader_selector {
    unsigned workgroup_size_variable:1;
    unsigned has_frac_inputs:1;
    unsigned has_frac_outputs:1;
+   unsigned has_flat_inputs:1;
+   unsigned can_lower_triangle_strip:1;
 
    BITSET_DECLARE(varying_frac_inputs, MAX_VARYINGS_INCL_PATCH * DXIL_IO_ROW_COMPONENTS);
    BITSET_DECLARE(varying_frac_outputs, MAX_VARYINGS_INCL_PATCH * DXIL_IO_ROW_COMPONENTS);
+   blake3_hash tcs_out_sig;
 
    bool is_variant;
    union {
@@ -316,9 +323,6 @@ d3d12_get_tcs_variant(struct d3d12_context *ctx, struct d3d12_tcs_variant_key *k
 
 unsigned
 missing_dual_src_outputs(struct d3d12_context* ctx);
-
-bool
-has_flat_varyings(struct d3d12_context* ctx);
 
 bool
 d3d12_compare_varying_info(const struct d3d12_varying_info *expect, const struct d3d12_varying_info *have);

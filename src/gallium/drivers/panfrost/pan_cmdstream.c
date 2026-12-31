@@ -1797,6 +1797,52 @@ panfrost_get_tex_desc(struct panfrost_batch *batch,
 }
 #endif
 
+#if PAN_ARCH >= 7
+static void
+panfrost_set_yuv_cr_siting(struct pan_image_view *iview,
+                           const struct pipe_sampler_view *pview)
+{
+   if (!pan_format_is_yuv(iview->format))
+      return;
+
+   const struct util_format_description *desc =
+      util_format_description(iview->format);
+   bool x_co_sited = pview->chroma_siting_x == PIPE_CHROMA_SITING_0;
+   bool y_co_sited = pview->chroma_siting_y == PIPE_CHROMA_SITING_0;
+
+   if (desc->subsampling == PIPE_VIDEO_CHROMA_FORMAT_420) {
+      /* Use a chroma location centered between the luma samples by
+       * default. Most codecs use co-siting (top-left) but using the center
+       * keeps the behavior expected by importers not setting the EGL dma-buf
+       * siting attribs. */
+      if (!x_co_sited && !y_co_sited)
+         return;
+
+      iview->yuv.override_cr_siting = true;
+      if (x_co_sited && y_co_sited) {
+         /* Chroma location is at the top-left luma sample. */
+         iview->yuv.cr_siting = MALI_YUV_CR_SITING_CO_SITED;
+      } else if (x_co_sited) {
+         /* Chroma location is vertically centered between the left luma
+          * samples. */
+         iview->yuv.cr_siting = MALI_YUV_CR_SITING_CENTER_Y;
+      } else {
+         /* Chroma location is horizontally centered between the top luma
+          * samples. */
+         iview->yuv.cr_siting = MALI_YUV_CR_SITING_CENTER_X;
+      }
+   } else if (desc->subsampling == PIPE_VIDEO_CHROMA_FORMAT_422) {
+      /* The horizontal chroma resolution is halved for YUV 4:2:2 so we can
+       * ignore the Y chroma siting hint. */
+      if (!x_co_sited)
+         return;
+
+      iview->yuv.override_cr_siting = true;
+      iview->yuv.cr_siting = MALI_YUV_CR_SITING_CO_SITED;
+   }
+}
+#endif
+
 static void
 panfrost_create_sampler_view_bo(struct panfrost_sampler_view *so,
                                 struct pipe_context *pctx,
@@ -1933,6 +1979,10 @@ panfrost_create_sampler_view_bo(struct panfrost_sampler_view *so,
 
    panfrost_set_image_view_planes(&iview, texture);
 
+#if PAN_ARCH >= 7
+   panfrost_set_yuv_cr_siting(&iview, &so->base);
+#endif
+
    unsigned size = (PAN_ARCH <= 5 ? pan_size(TEXTURE) : 0) +
                    GENX(pan_texture_estimate_payload_size)(&iview);
 
@@ -1994,6 +2044,10 @@ static void
 panfrost_emit_null_texture(struct mali_texture_packed *out)
 
 {
+#if PAN_ARCH >= 9
+   pan_cast_and_pack(out, NULL_DESCRIPTOR, cfg)
+      ;
+#else
    /* Annoyingly, an all zero texture descriptor is not valid and will raise
     * a DATA_INVALID_FAULT if you try to texture it, instead of returning
     * 0000s! Fill in with sometthing that will behave robustly.
@@ -2009,6 +2063,7 @@ panfrost_emit_null_texture(struct mali_texture_packed *out)
       cfg.texel_ordering = MALI_TEXTURE_LAYOUT_LINEAR;
 #endif
    }
+#endif
 }
 #endif
 
@@ -5860,6 +5915,10 @@ panfrost_create_sampler_view(struct pipe_context *pctx,
       rzalloc(pctx, struct panfrost_sampler_view);
    struct panfrost_resource *ptexture = pan_resource(texture);
 
+   /* Before the batch that writes it is submitted, see
+    * panfrost_batch_msrtt_zs() */
+   ptexture->msrtt_zs.keep = true;
+
    pan_resource_modifier_legalize(ctx, ptexture, template->format, false,
                                   false);
    pipe_reference(NULL, &texture->reference);
@@ -6063,11 +6122,15 @@ prepare_shader(struct panfrost_compiled_shader *state,
       else if (vs)
          cfg.vertex_warp_limit = MALI_WARP_LIMIT_HALF;
 #endif
-
+#if PAN_ARCH >= 15
+      cfg.register_count = pan_register_count(state->info.work_reg_count);
+      cfg.preload.r0_r15 = state->info.preload;
+#else
       cfg.register_allocation =
          pan_register_allocation(state->info.work_reg_count);
-      cfg.binary = state->bin.gpu;
       cfg.preload.r48_r63 = (state->info.preload >> 48);
+#endif
+      cfg.binary = state->bin.gpu;
       cfg.flush_to_zero_mode = panfrost_ftz_mode(&state->info);
 
       if (cfg.stage == MALI_SHADER_STAGE_FRAGMENT)
@@ -6083,10 +6146,15 @@ prepare_shader(struct panfrost_compiled_shader *state,
 #if PAN_ARCH < 12
       cfg.vertex_warp_limit = MALI_WARP_LIMIT_HALF;
 #endif
+#if PAN_ARCH >= 15
+      cfg.register_count = pan_register_count(state->info.work_reg_count);
+      cfg.preload.r0_r15 = state->info.preload;
+#else
       cfg.register_allocation =
          pan_register_allocation(state->info.work_reg_count);
-      cfg.binary = state->bin.gpu + state->info.vs.no_psiz_offset;
       cfg.preload.r48_r63 = (state->info.preload >> 48);
+#endif
+      cfg.binary = state->bin.gpu + state->info.vs.no_psiz_offset;
       cfg.flush_to_zero_mode = panfrost_ftz_mode(&state->info);
    }
 

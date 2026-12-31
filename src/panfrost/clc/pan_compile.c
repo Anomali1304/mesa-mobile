@@ -10,6 +10,7 @@
 #include "panfrost/compiler/bifrost/bifrost_compile.h"
 #include "panfrost/compiler/pan_compiler.h"
 #include "panfrost/compiler/pan_nir.h"
+#include "panfrost/model/pan_model.h"
 #include "nir.h"
 #include "nir_builder.h"
 #include "nir_builder_opcodes.h"
@@ -60,7 +61,6 @@ optimize(nir_shader *nir)
    do {
       progress = false;
 
-      NIR_PASS(progress, nir, nir_split_var_copies);
       NIR_PASS(progress, nir, nir_split_struct_vars, nir_var_function_temp);
       NIR_PASS(progress, nir, nir_lower_var_copies);
       NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
@@ -375,6 +375,14 @@ main(int argc, const char **argv)
             .fau.reserved = fau_reserved,
          };
 
+         /* Pointers have 64 bits here, but nir_get_ptr_bitsize() says so for
+          * kernels only. Stay one until the last of them is lowered, or
+          * variables that a pass creates (nir_split_struct_vars) get 32-bit
+          * derefs, which end up in 64-bit address math.
+          */
+         s->info.stage = MESA_SHADER_KERNEL;
+         s->info.cs.ptr_size = 64;
+
          nir_link_shader_functions(s, nir);
          NIR_PASS(_, s, nir_inline_functions);
          nir_remove_non_entrypoints(s);
@@ -433,6 +441,8 @@ main(int argc, const char **argv)
 
          NIR_PASS(_, s, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
                   glsl_get_cl_type_size_align);
+
+         s->info.stage = MESA_SHADER_COMPUTE;
 
          pan_preprocess_nir(s, target_arch);
 

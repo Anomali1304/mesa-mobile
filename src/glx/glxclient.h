@@ -114,6 +114,7 @@ struct __GLXDRIscreenRec {
 		     int64_t *msc, int64_t *sbc);
    int (*setSwapInterval)(__GLXDRIdrawable *pdraw, int interval);
    int (*getSwapInterval)(__GLXDRIdrawable *pdraw);
+   int (*getBufferAge)(__GLXDRIdrawable *pdraw);
    void (*bindTexImage)(__GLXDRIdrawable *pdraw, int buffer, const int *attribs);
 
    int maxSwapInterval;
@@ -234,6 +235,12 @@ struct glx_context_vtable {
    void (*destroy)(struct glx_context *ctx);
    int (*bind)(struct glx_context *context, GLXDrawable draw, GLXDrawable read);
    void (*unbind)(struct glx_context *context);
+   /* Optional. Switch directly from old to context (same vtable and display;
+    * old may equal context) while holding the GLX lock. On failure, unbind()
+    * is not called and neither context may remain current. When set, unbind()
+    * runs only when releasing to NULL or switching backends.
+    */
+   int (*rebind)(struct glx_context *context, struct glx_context *old, GLXDrawable draw, GLXDrawable read);
    void (*wait_gl)(struct glx_context *ctx);
    void (*wait_x)(struct glx_context *ctx);
    void (*copy_context)(Display *dpy,
@@ -241,6 +248,15 @@ struct glx_context_vtable {
                         struct glx_context *dst,
                         unsigned long mask);
    void (*swap_buffers)(Display *dpy, GLXDrawable drawable);
+
+   /* Optional (unlike the slots above). When NULL, glxcmds.c falls back to
+    * the DRI drawable hooks or GLX protocol. Backends that track swap
+    * interval per context (such as AppleGL) populate these.
+    *   set_swap_interval returns 0 or a GLX error code
+    *   get_swap_interval returns the current interval (or 0 on failure).
+    */
+   int (*set_swap_interval)(struct glx_context *ctx, int interval);
+   int (*get_swap_interval)(struct glx_context *ctx);
 };
 
 /**
@@ -504,9 +520,11 @@ struct glx_screen_vtable {
 };
 
 /**
- * Backend-specific dispatch for GLX drawable lifecycle and per-drawable queries.
- * The slot signatures match the public glX* entry points they back; each backend's
- * screen-creation function installs an instance on struct glx_screen.drawable_vtable.
+ * Backend-specific dispatch for GLX drawable lifecycle and per-drawable
+ * operations.  The slot signatures match the public glX* entry points they
+ * back; each backend's screen-creation function installs an instance on
+ * struct glx_screen.drawable_vtable.  All slots are required; callers do not
+ * check for NULL.
  */
 struct glx_drawable_vtable {
    GLXPbuffer (*create_pbuffer)(Display *dpy, GLXFBConfig config, const int *attrib_list);
@@ -523,6 +541,10 @@ struct glx_drawable_vtable {
                          unsigned int *value);
    GLXPixmap (*create_glx_pixmap)(Display *dpy, XVisualInfo *vis, Pixmap pixmap);
    void (*destroy_glx_pixmap)(Display *dpy, GLXPixmap glxpixmap);
+   void (*swap_interval_ext)(Display *dpy, GLXDrawable drawable, int interval);
+   void (*copy_sub_buffer)(Display *dpy, GLXDrawable drawable, int x, int y, int width, int height);
+   void (*bind_tex_image)(Display *dpy, GLXDrawable drawable, int buffer, const int *attrib_list);
+   void (*release_tex_image)(Display *dpy, GLXDrawable drawable, int buffer);
 };
 
 struct glx_screen
@@ -740,6 +762,12 @@ extern int __glXQueryDrawable(Display *dpy, GLXDrawable drawable,
 extern GLXPixmap __glXCreateGLXPixmap(Display *dpy, XVisualInfo *vis,
                                       Pixmap pixmap);
 extern void __glXDestroyGLXPixmap(Display *dpy, GLXPixmap glxpixmap);
+extern void __glXSwapIntervalEXT(Display *dpy, GLXDrawable drawable, int interval);
+extern void __glXCopySubBufferMESA(Display *dpy, GLXDrawable drawable,
+                                   int x, int y, int width, int height);
+extern void __glXBindTexImageEXT(Display *dpy, GLXDrawable drawable, int buffer,
+                                 const int *attrib_list);
+extern void __glXReleaseTexImageEXT(Display *dpy, GLXDrawable drawable, int buffer);
 
 extern const struct glx_drawable_vtable glx_protocol_drawable_vtable;
 
@@ -831,6 +859,12 @@ GetGLXDRIDrawable(Display *dpy, GLXDrawable drawable);
 #endif
 
 extern struct glx_screen *GetGLXScreenConfigs(Display * dpy, int scrn);
+
+/* Return the first non-NULL glx_screen on the display, or NULL if GLX is
+ * unavailable.  Used by entry points that take only a GLXDrawable to select a
+ * drawable_vtable; every screen on a display uses the same backend.
+ */
+extern struct glx_screen *__glXAnyScreen(Display *dpy);
 
 #ifdef GLX_USE_APPLEGL
 extern struct glx_screen *

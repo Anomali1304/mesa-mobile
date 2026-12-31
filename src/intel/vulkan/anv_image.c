@@ -108,6 +108,7 @@ image_binding_grow(const struct anv_device *device,
                    uint64_t offset,
                    uint64_t size,
                    uint32_t alignment,
+                   uint32_t padding,
                    struct anv_image_memory_range *out_range)
 {
    /* We overwrite 'offset' but need to remember if it was implicit. */
@@ -137,7 +138,8 @@ image_binding_grow(const struct anv_device *device,
       &image->bindings[binding].memory_range;
 
    if (has_implicit_offset) {
-      offset = align64(container->offset + container->size, alignment);
+      offset = align64(container->offset +
+                       container->size - container->padding, alignment);
    } else {
       /* Offset must be validated because it comes from
        * VkImageDrmFormatModifierExplicitCreateInfoEXT.
@@ -167,14 +169,23 @@ image_binding_grow(const struct anv_device *device,
       }
    }
 
+   /* For the media engines, the chroma plane must be placed relative to the
+    * gamma plane at a multiple of the gamma plane's surface pitch in bytes.
+    * The Intel VA-API driver is hard coded to this specific layout, so to
+    * allow for compatibility with our driver, we also have to ignore padding
+    * bytes of each previous plane when calculating a surface's offset.
+    */
+   uint32_t prev_pad = container->size - container->padding;
    container->size = MAX2(container->size, memory_range_end);
    container->alignment = MAX2(container->alignment, alignment);
+   container->padding = container->size - MAX2(prev_pad, memory_range_end - padding);
 
    *out_range = (struct anv_image_memory_range) {
       .binding = binding,
       .alignment = alignment,
       .size = size,
       .offset = offset,
+      .padding = padding,
    };
 
    return VK_SUCCESS;
@@ -432,6 +443,7 @@ add_surface(struct anv_device *device,
    return image_binding_grow(device, image, binding, offset,
                              surf->isl.size_B,
                              surf->isl.alignment_B,
+                             surf->isl.padding_B,
                              &surf->memory_range);
 }
 
@@ -677,7 +689,7 @@ add_aux_state_tracking_buffer(struct anv_device *device,
 
    return image_binding_grow(device, image, binding,
                              state_offset, state_size, clear_color_alignment,
-                             &image->planes[plane].fast_clear_memory_range);
+                             0, &image->planes[plane].fast_clear_memory_range);
 }
 
 static VkResult MUST_CHECK
@@ -693,7 +705,7 @@ add_compression_control_buffer(struct anv_device *device,
                              image->planes[plane].primary_surface.isl.size_B /
                              INTEL_AUX_MAP_MAIN_SIZE_SCALEDOWN,
                              INTEL_AUX_MAP_META_ALIGNMENT_B,
-                             &image->planes[plane].compr_ctrl_memory_range);
+                             0, &image->planes[plane].compr_ctrl_memory_range);
 }
 
 static bool
@@ -970,7 +982,7 @@ add_video_buffers(struct anv_device *device,
    }
 
    ok = image_binding_grow(device, image, ANV_IMAGE_MEMORY_BINDING_PRIVATE,
-                           ANV_OFFSET_IMPLICIT, size, 64, &image->vid_dmv_top_surface);
+                           ANV_OFFSET_IMPLICIT, size, 64, 0, &image->vid_dmv_top_surface);
    if (ok != VK_SUCCESS)
       return ok;
 
@@ -1008,7 +1020,7 @@ add_video_buffers(struct anv_device *device,
          ok = image_binding_grow(device, image, ANV_IMAGE_MEMORY_BINDING_PRIVATE,
                                  ANV_OFFSET_IMPLICIT,
                                  (uint64_t)ds.slice8_B * image->vk.array_layers,
-                                 4096, &image->vid_ds_8x_surface);
+                                 4096, 0, &image->vid_ds_8x_surface);
          if (ok != VK_SUCCESS)
             return ok;
       }
@@ -1018,7 +1030,7 @@ add_video_buffers(struct anv_device *device,
          ok = image_binding_grow(device, image, ANV_IMAGE_MEMORY_BINDING_PRIVATE,
                                  ANV_OFFSET_IMPLICIT,
                                  (uint64_t)ds.slice4_B * image->vk.array_layers,
-                                 4096, &image->vid_ds_4x_surface);
+                                 4096, 0, &image->vid_ds_4x_surface);
          if (ok != VK_SUCCESS)
             return ok;
       }
@@ -1040,7 +1052,7 @@ add_video_buffers(struct anv_device *device,
          if (profile_list->pProfiles[i].videoCodecOperation == VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR ||
              profile_list->pProfiles[i].videoCodecOperation == VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR) {
             ok = image_binding_grow(device, image, ANV_IMAGE_MEMORY_BINDING_PRIVATE,
-                                    ANV_OFFSET_IMPLICIT, size, 4096, &image->av1_cdf_table);
+                                    ANV_OFFSET_IMPLICIT, size, 4096, 0, &image->av1_cdf_table);
          }
       }
    } else {
@@ -1048,7 +1060,7 @@ add_video_buffers(struct anv_device *device,
        * tables all the time.
        */
       ok = image_binding_grow(device, image, ANV_IMAGE_MEMORY_BINDING_PRIVATE,
-                              ANV_OFFSET_IMPLICIT, size, 4096, &image->av1_cdf_table);
+                              ANV_OFFSET_IMPLICIT, size, 4096, 0, &image->av1_cdf_table);
    }
 
    return ok;
@@ -1845,7 +1857,7 @@ anv_image_init_sparse_bindings(struct anv_image *image,
             continue;
 
          b->address = anv_address_add(base_address, b->memory_range.offset);
-         b->address64 = anv_address_physical(b->address);
+         b->address64 = anv_address_physical(device->info, b->address);
       }
    } else {
       anv_image_finish_sparse_bindings(image);
@@ -2059,6 +2071,14 @@ anv_image_init(struct anv_device *device, struct anv_image *image,
          anv_perf_warn(VK_LOG_OBJS(&image->vk.base),
                        "Disabling aux: "
                        "multiplanar color workaround");
+         isl_extra_usage_flags |= ISL_SURF_USAGE_DISABLE_AUX_BIT;
+      }
+
+      if ((image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
+          device->info->has_aux_map && !image->from_wsi) {
+         anv_perf_warn(VK_LOG_OBJS(&image->vk.base),
+                       "Disabling aux: "
+                       "aliased image has_aux_map and not from WSI");
          isl_extra_usage_flags |= ISL_SURF_USAGE_DISABLE_AUX_BIT;
       }
 
@@ -2520,15 +2540,18 @@ anv_GetImageOpaqueCaptureDescriptorDataEXT(VkDevice device,
                                            const VkImageCaptureDescriptorDataInfoEXT *pInfo,
                                            void *pData)
 {
+   ANV_FROM_HANDLE(anv_device, anv_device, device);
    ANV_FROM_HANDLE(anv_image, image, pInfo->image);
 
    struct anv_image_opaque_capture_data *bound_addresses = pData;
    memset(bound_addresses, 0, sizeof(*bound_addresses));
 
    bound_addresses->main_binding =
-      anv_address_physical(image->bindings[ANV_IMAGE_MEMORY_BINDING_MAIN].address);
+      anv_address_physical(anv_device->info,
+                           image->bindings[ANV_IMAGE_MEMORY_BINDING_MAIN].address);
    bound_addresses->private_binding =
-      anv_address_physical(image->bindings[ANV_IMAGE_MEMORY_BINDING_PRIVATE].address);
+      anv_address_physical(anv_device->info,
+                           image->bindings[ANV_IMAGE_MEMORY_BINDING_PRIVATE].address);
 
    return VK_SUCCESS;
 }
@@ -2671,6 +2694,26 @@ resolve_anb_image(struct anv_device *device,
           ANV_IMAGE_MEMORY_BINDING_MAIN);
    assert(image->bindings[ANV_IMAGE_MEMORY_BINDING_MAIN].address.bo == NULL);
    assert(image->bindings[ANV_IMAGE_MEMORY_BINDING_MAIN].address.offset == 0);
+   assert(image->bindings[ANV_IMAGE_MEMORY_BINDING_MAIN].memory_range.padding <
+          device->info->mem_alignment);
+
+   /* We guard any imported allocations with an extra page, so its safe to ignore
+    * padding requirements while validating the size of this buffer.
+    */
+   VkDeviceSize unpadded_image_size =
+      align64(image->bindings[ANV_IMAGE_MEMORY_BINDING_MAIN].memory_range.size -
+              image->bindings[ANV_IMAGE_MEMORY_BINDING_MAIN].memory_range.padding,
+              image->bindings[ANV_IMAGE_MEMORY_BINDING_MAIN].memory_range.alignment);
+
+   if (bo->size < unpadded_image_size) {
+      result = vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                         "dma-buf from VkNativeBufferANDROID is too small for "
+                         "VkImage: %"PRIu64"B < %"PRIu64"B",
+                         bo->size, aligned_image_size);
+      anv_device_release_bo(device, bo);
+      return result;
+   }
+
    image->bindings[ANV_IMAGE_MEMORY_BINDING_MAIN].address.bo = bo;
    image->from_gralloc = true;
 
@@ -3090,11 +3133,11 @@ anv_image_map_aux_tt(struct anv_device *device,
          main_aux_alignment);
 
       if (intel_aux_map_add_mapping(device->aux_map_ctx,
-                                    anv_address_physical(start_addr),
-                                    anv_address_physical(aux_addr),
+                                    anv_address_physical(device->info, start_addr),
+                                    anv_address_physical(device->info, aux_addr),
                                     main_size, format_bits)) {
          image->planes[plane].aux_tt.mapped = true;
-         image->planes[plane].aux_tt.addr = anv_address_physical(start_addr);
+         image->planes[plane].aux_tt.addr = anv_address_physical(device->info, start_addr);
          image->planes[plane].aux_tt.size = main_size;
          return true;
       }
@@ -3108,11 +3151,11 @@ anv_image_map_aux_tt(struct anv_device *device,
          const uint64_t format_bits =
             intel_aux_map_format_bits_for_isl_surf(surf);
          if (intel_aux_map_add_mapping(device->aux_map_ctx,
-                                       anv_address_physical(main_addr),
-                                       anv_address_physical(aux_addr),
+                                       anv_address_physical(device->info, main_addr),
+                                       anv_address_physical(device->info, aux_addr),
                                        surf->size_B, format_bits)) {
             image->planes[plane].aux_tt.mapped = true;
-            image->planes[plane].aux_tt.addr = anv_address_physical(main_addr);
+            image->planes[plane].aux_tt.addr = anv_address_physical(device->info, main_addr);
             image->planes[plane].aux_tt.size = surf->size_B;
             return true;
          }
@@ -3129,11 +3172,11 @@ anv_image_bind_address(struct anv_device *device,
                         enum anv_image_memory_binding binding,
                         struct anv_address address)
 {
-   assert(anv_address_physical(address) %
+   assert(anv_address_physical(device->info, address) %
           image->bindings[binding].memory_range.alignment == 0);
 
    image->bindings[binding].address = address;
-   image->bindings[binding].address64 = anv_address_physical(address);
+   image->bindings[binding].address64 = anv_address_physical(device->info, address);
 
    /* Map bindings for images with host transfer usage, so that we don't have
     * to map/unmap things at every host operation. We map cached, that means
@@ -4508,6 +4551,8 @@ VkResult anv_GetImageOpaqueCaptureDataEXT(
     const VkImage*                              pImages,
     VkHostAddressRangeEXT*                      pDatas)
 {
+   ANV_FROM_HANDLE(anv_device, device, _device);
+
    for (uint32_t i = 0; i < imageCount; i++) {
       ANV_FROM_HANDLE(anv_image, image, pImages[i]);
 
@@ -4516,10 +4561,12 @@ VkResult anv_GetImageOpaqueCaptureDataEXT(
       /* Main binding is the sparse VA, we should return 0 consistently for non-sparse. */
       if (anv_image_is_sparse(image)) {
          bound_addresses.main_binding =
-            anv_address_physical(image->bindings[ANV_IMAGE_MEMORY_BINDING_MAIN].address);
+            anv_address_physical(device->info,
+                                 image->bindings[ANV_IMAGE_MEMORY_BINDING_MAIN].address);
       }
       bound_addresses.private_binding =
-         anv_address_physical(image->bindings[ANV_IMAGE_MEMORY_BINDING_PRIVATE].address);
+         anv_address_physical(device->info,
+                              image->bindings[ANV_IMAGE_MEMORY_BINDING_PRIVATE].address);
       memcpy(pDatas[i].address, &bound_addresses, sizeof(struct anv_image_opaque_capture_data));
    }
 

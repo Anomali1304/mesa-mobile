@@ -33,7 +33,7 @@ r500_transform_IF_instr(struct radeon_compiler *c, struct rc_instruction *inst_i
 
       /* Make sure it is safe for the writers to write to
        * ALU Result */
-      util_dynarray_foreach(writer_list, struct rc_variable *, writer_ptr) {
+      util_dynarray_foreach (writer_list, struct rc_variable *, writer_ptr) {
          struct rc_instruction *inst;
          writer = *writer_ptr;
          /* We are going to modify the destination register
@@ -93,7 +93,7 @@ r500_transform_IF_instr(struct radeon_compiler *c, struct rc_instruction *inst_i
    } else {
       rc_compare_func compare_func = RC_COMPARE_FUNC_NEVER;
       unsigned int preserve_opcode = 0;
-      util_dynarray_foreach(writer_list, struct rc_variable *, writer_ptr) {
+      util_dynarray_foreach (writer_list, struct rc_variable *, writer_ptr) {
          writer = *writer_ptr;
          switch (writer->Inst->U.I.Opcode) {
          case RC_OPCODE_SEQ:
@@ -132,107 +132,15 @@ r500_transform_IF_instr(struct radeon_compiler *c, struct rc_instruction *inst_i
 }
 
 void
-r500_transform_IF(struct radeon_compiler *c, void *user)
+r500_transform_IF(struct radeon_compiler *c)
 {
    struct util_dynarray *var_list = rc_get_variables(c);
 
-   struct rc_instruction *inst = c->Program.Instructions.Next;
-   while (inst != &c->Program.Instructions) {
-      struct rc_instruction *current = inst;
-      inst = inst->Next;
-
-      if (current->U.I.Opcode == RC_OPCODE_IF)
-         r500_transform_IF_instr(c, current, var_list);
+   rc_foreach_inst_safe (inst, &c->Program) {
+      if (inst->U.I.Opcode == RC_OPCODE_IF)
+         r500_transform_IF_instr(c, inst, var_list);
    }
 }
-
-static int
-r500_swizzle_is_native(rc_opcode opcode, struct rc_src_register reg)
-{
-   unsigned int relevant;
-   int i;
-
-   if (opcode == RC_OPCODE_TEX || opcode == RC_OPCODE_TXB || opcode == RC_OPCODE_TXP ||
-       opcode == RC_OPCODE_TXD || opcode == RC_OPCODE_TXL || opcode == RC_OPCODE_KIL) {
-      if (reg.Abs)
-         return 0;
-
-      /* Texture coordinates can be only read from temporary file,
-       * input is just a temporary with varying in it.
-       */
-      if (reg.File != RC_FILE_TEMPORARY && reg.File != RC_FILE_INPUT)
-         return 0;
-
-      if (opcode == RC_OPCODE_KIL && (reg.Swizzle != RC_SWIZZLE_XYZW || reg.Negate != RC_MASK_NONE))
-         return 0;
-
-      for (i = 0; i < 4; ++i) {
-         unsigned int swz = GET_SWZ(reg.Swizzle, i);
-         if (swz == RC_SWIZZLE_UNUSED) {
-            reg.Negate &= ~(1 << i);
-            continue;
-         }
-         if (swz >= 4)
-            return 0;
-      }
-
-      if (reg.Negate)
-         return 0;
-
-      return 1;
-   } else if (opcode == RC_OPCODE_DDX || opcode == RC_OPCODE_DDY) {
-      /* DDX/MDH and DDY/MDV explicitly ignore incoming swizzles;
-       * if it doesn't fit perfectly into a .xyzw case... */
-      if (reg.Swizzle == RC_SWIZZLE_XYZW && !reg.Abs && !reg.Negate)
-         return 1;
-
-      return 0;
-   } else {
-      /* ALU instructions support almost everything */
-      relevant = 0;
-      for (i = 0; i < 3; ++i) {
-         unsigned int swz = GET_SWZ(reg.Swizzle, i);
-         if (swz != RC_SWIZZLE_UNUSED && swz != RC_SWIZZLE_ZERO)
-            relevant |= 1 << i;
-      }
-      if ((reg.Negate & relevant) && ((reg.Negate & relevant) != relevant))
-         return 0;
-
-      return 1;
-   }
-}
-
-/**
- * Split source register access.
- *
- * The only thing we *cannot* do in an ALU instruction is per-component
- * negation.
- */
-static void
-r500_swizzle_split(struct rc_src_register src, unsigned int usemask, struct rc_swizzle_split *split)
-{
-   unsigned int negatebase[2] = {0, 0};
-   int i;
-
-   for (i = 0; i < 4; ++i) {
-      unsigned int swz = GET_SWZ(src.Swizzle, i);
-      if (swz == RC_SWIZZLE_UNUSED || !GET_BIT(usemask, i))
-         continue;
-      negatebase[GET_BIT(src.Negate, i)] |= 1 << i;
-   }
-
-   split->NumPhases = 0;
-
-   for (i = 0; i <= 1; ++i) {
-      if (!negatebase[i])
-         continue;
-
-      split->Phase[split->NumPhases++] = negatebase[i];
-   }
-}
-
-const struct rc_swizzle_caps r500_swizzle_caps = {.IsNative = r500_swizzle_is_native,
-                                                  .Split = r500_swizzle_split};
 
 static char *
 toswiz(int swiz_val)
@@ -338,7 +246,7 @@ to_texop(int val)
 }
 
 void
-r500FragmentProgramDump(struct radeon_compiler *c, void *user)
+r500FragmentProgramDump(struct radeon_compiler *c)
 {
    struct r300_fragment_program_compiler *compiler = (struct r300_fragment_program_compiler *)c;
    struct r500_fragment_program_code *code = &compiler->code->code.r500;

@@ -11,6 +11,7 @@
 #include "r600d.h"
 
 #include <errno.h>
+#include "compiler/glsl_types.h"
 #include "pipe/p_shader_tokens.h"
 #include "util/u_debug.h"
 #include "util/u_endian.h"
@@ -302,8 +303,6 @@ static void r600_init_shader_caps(struct r600_screen *rscreen)
 			R600_MAX_CONST_BUFFER_SIZE;
 
 		caps->max_const_buffers = R600_MAX_USER_CONST_BUFFERS;
-		caps->cont_supported = true;
-		caps->tgsi_sqrt_supported = true;
 		caps->indirect_temp_addr = true;
 		caps->indirect_const_addr = true;
 		caps->integers = true;
@@ -406,7 +405,10 @@ static void r600_init_screen_caps(struct r600_screen *rscreen)
 	enum radeon_family family = rscreen->b.family;
 
 	/* Supported features (boolean caps). */
-	caps->prefer_real_buffer_in_constbuf0 = true;
+	/* On big-endian r600_set_constant_buffer() swaps user buffers to little
+	 * endian; a real buffer from the threaded context is uploaded as is.
+	 */
+	caps->prefer_real_buffer_in_constbuf0 = !UTIL_ARCH_BIG_ENDIAN;
 	caps->npot_textures = true;
 	caps->mixed_framebuffer_sizes = true;
 	caps->mixed_color_depth_bits = true;
@@ -662,6 +664,8 @@ static void r600_destroy_screen(struct pipe_screen* pscreen)
 	}
 
 	r600_destroy_common_screen(&rscreen->b);
+
+	glsl_type_singleton_decref();
 }
 
 static struct pipe_resource *r600_resource_create(struct pipe_screen *screen,
@@ -713,6 +717,8 @@ struct pipe_screen *r600_screen_create(struct radeon_winsys *ws,
 		FREE(rscreen);
 		return NULL;
 	}
+
+	glsl_type_singleton_init_or_ref();
 
 	rscreen->b.b.finalize_nir = r600_finalize_nir;
 

@@ -28,6 +28,7 @@
 #include "util/slab.h"
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
+#include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "util/vma.h"
 
@@ -44,7 +45,8 @@ extern uint64_t os_page_size;
 #define SUBALLOC_SIZE (32 * 1024)
 /* Maximum known alignment requirement is a6xx's TEX_CONST at 16 dwords */
 #define SUBALLOC_ALIGNMENT 64
-#define RING_FLAGS (FD_BO_GPUREADONLY | FD_BO_CACHED_COHERENT | FD_BO_HINT_COMMAND)
+#define RING_FLAGS (FD_BO_GPUREADONLY | FD_BO_CACHED_COHERENT | FD_BO_HINT_COMMAND | \
+                    FD_BO_NO_32B_ROLLOVER)
 
 /*
  * Stupid/simple growable array implementation:
@@ -98,6 +100,7 @@ struct fd_device_funcs {
 
    struct fd_pipe *(*pipe_new)(struct fd_device *dev, enum fd_pipe_id id,
                                unsigned prio);
+   bool (*init_iova)(struct fd_pipe *pipe);
    int (*flush)(struct fd_device *dev);
    void (*destroy)(struct fd_device *dev);
 };
@@ -220,6 +223,51 @@ struct fd_device {
 
    bool has_cached_coherent;
 
+   /*
+    * Notes on userspace iova allocation (has_userspace_iova):
+    *
+    * Both the new (GEM_NEW) and the import paths allocate the iova from
+    * address_space.  The iova (vma on the kernel side) lives in the GPU
+    * address space of the drm fd, which is 1:1 with fd_device, so nothing
+    * outside of this device can place a vma there.  A PRIME import of an
+    * object that is already open returns the existing handle, so with
+    * the handle de-duplication an imported handle that the device does
+    * not know about has no iova yet.  GEM_OPEN (flink) is the exception,
+    * as it always returns a new handle, so msm only enables this on
+    * render nodes, where GEM_OPEN is not allowed.
+    *
+    * The GPU can keep using a bo's iova after the last reference to the
+    * bo is dropped, until the submits using it retire, so the range can
+    * not go straight back to the heap:
+    *
+    *  - virtio: a per-pipe retire_queue holds an extra reference to each
+    *    submit (and indirectly all the bo's it references) until the
+    *    out-fence is signaled.
+    *
+    *  - msm: a destroyed bo is moved to zombie_vmas with its GEM handle
+    *    still open.  Once the kernel reports it idle, its iova is cleared
+    *    with SET_IOVA(0), the handle is closed and the range is returned
+    *    to the heap.  Zombies are not in handle_table, so an import that
+    *    gets back a handle that a zombie still holds revives the zombie,
+    *    keeping its old iova.
+    */
+   struct util_vma_heap address_space;
+   simple_mtx_t address_space_lock;
+   bool has_userspace_iova;
+
+   uint64_t va_start, va_end;
+
+   /*
+    * Ranges reserved with fd_device_reserve_iova() for frontend-managed
+    * VMs.  They are taken out of address_space when reserved, and
+    * FD_BO_NO_VMA bo's get their iova inside one of them rather than
+    * from address_space.  Each range counts the bo's bound in it, and
+    * reaping an msm zombie of such a bo drops that count instead of
+    * freeing heap space.  A released range only goes back to
+    * address_space once nothing is bound in it anymore.
+    */
+   struct util_dynarray frontend_vms;
+
    bool closefd; /* call close(fd) upon destruction */
 
    bool disable_explicit_sync_heuristic;
@@ -267,6 +315,38 @@ fd_device_threaded_submit(struct fd_device *dev)
 {
    return util_queue_is_initialized(&dev->submit_queue);
 }
+
+static inline void
+fd_dev_free_iova(struct fd_device *dev, uint64_t iova, uint32_t size)
+{
+   simple_mtx_lock(&dev->address_space_lock);
+   util_vma_heap_free(&dev->address_space, iova, size);
+   simple_mtx_unlock(&dev->address_space_lock);
+}
+
+static inline uint64_t
+fd_dev_alloc_iova(struct fd_device *dev, uint32_t size, uint32_t flags)
+{
+   uint64_t iova;
+
+   simple_mtx_lock(&dev->address_space_lock);
+   dev->address_space.nospan_shift = (flags & FD_BO_NO_32B_ROLLOVER) ? 32 : 0;
+   iova = util_vma_heap_alloc(&dev->address_space, size, os_page_size);
+   simple_mtx_unlock(&dev->address_space_lock);
+
+   return iova;
+}
+
+struct fd_frontend_vm {
+   uint64_t start;
+   uint64_t size;
+   uint32_t bound;
+   bool released;
+};
+
+bool fd_dev_frontend_vm_bind(struct fd_device *dev, uint64_t iova,
+                             uint64_t size);
+void fd_dev_frontend_vm_unbind(struct fd_device *dev, uint64_t iova);
 
 #define foreach_submit(name, list) \
    list_for_each_entry(struct fd_submit, name, list, node)
@@ -419,6 +499,7 @@ struct fd_bo_funcs {
    int (*cpu_prep)(struct fd_bo *bo, struct fd_pipe *pipe, uint32_t op);
    int (*madvise)(struct fd_bo *bo, int willneed);
    uint64_t (*iova)(struct fd_bo *bo);
+   int (*set_iova)(struct fd_bo *bo, uint64_t iova);
    void (*set_name)(struct fd_bo *bo, const char *fmt, va_list ap);
    int (*dmabuf)(struct fd_bo *bo);
 

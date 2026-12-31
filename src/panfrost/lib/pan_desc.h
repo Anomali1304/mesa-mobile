@@ -40,6 +40,7 @@ struct pan_fb_color_attachment {
    bool clear;
    bool preload;
    bool discard;
+   bool yuv_full_range;
    uint32_t clear_value[4];
 };
 
@@ -287,7 +288,8 @@ pan_calc_workgroups_per_task(const struct pan_compute_dim *shader_local_size,
     * per tasks as we can fit without exceeding the above thread limit */
    unsigned threads_per_wg =
       shader_local_size->x * shader_local_size->y * shader_local_size->z;
-   assert(threads_per_wg > 0 && threads_per_wg <= props->max_threads_per_wg);
+   assert(threads_per_wg > 0 &&
+          threads_per_wg <= pan_max_threads_per_wg(props));
    unsigned wg_per_task = DIV_ROUND_UP(max_threads_per_task, threads_per_wg);
    assert(wg_per_task > 0 && wg_per_task <= max_threads_per_task);
 
@@ -473,6 +475,7 @@ struct pan_attachment_info {
    const struct pan_image_view *iview;
    unsigned layer_or_z_slice;
    unsigned fb_tile_size_px;
+   bool yuv_full_range;
 };
 
 #if PAN_ARCH >= 5

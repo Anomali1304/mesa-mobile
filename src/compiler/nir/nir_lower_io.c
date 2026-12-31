@@ -1017,8 +1017,9 @@ nir_get_io_offset_src_number(const nir_intrinsic_instr *instr)
    case nir_intrinsic_load_global_intel:
    case nir_intrinsic_load_global_2x32:
    case nir_intrinsic_load_global_constant:
-   case nir_intrinsic_load_global_etna:
    case nir_intrinsic_load_global_nv:
+   case nir_intrinsic_load_global_cvt_pan:
+   case nir_intrinsic_load_global_pan:
    case nir_intrinsic_load_global_transpose_amd:
    case nir_intrinsic_load_scratch:
    case nir_intrinsic_load_scratch_nv:
@@ -1033,9 +1034,11 @@ nir_get_io_offset_src_number(const nir_intrinsic_instr *instr)
    case nir_intrinsic_global_atomic:
    case nir_intrinsic_global_atomic_2x32:
    case nir_intrinsic_global_atomic_nv:
+   case nir_intrinsic_global_atomic_pan:
    case nir_intrinsic_global_atomic_swap:
    case nir_intrinsic_global_atomic_swap_2x32:
    case nir_intrinsic_global_atomic_swap_nv:
+   case nir_intrinsic_global_atomic_swap_pan:
    case nir_intrinsic_load_coefficients_agx:
    case nir_intrinsic_load_shared_block_intel:
    case nir_intrinsic_load_global_block_intel:
@@ -1065,6 +1068,8 @@ nir_get_io_offset_src_number(const nir_intrinsic_instr *instr)
    case nir_intrinsic_load_global_constant_offset:
    case nir_intrinsic_load_global_constant_bounded:
    case nir_intrinsic_load_global_offset:
+   case nir_intrinsic_load_etna:
+   case nir_intrinsic_load_constant_etna:
    case nir_intrinsic_store_output:
    case nir_intrinsic_store_pixel_local:
    case nir_intrinsic_store_shared:
@@ -1074,8 +1079,10 @@ nir_get_io_offset_src_number(const nir_intrinsic_instr *instr)
    case nir_intrinsic_store_global:
    case nir_intrinsic_store_global_intel:
    case nir_intrinsic_store_global_2x32:
-   case nir_intrinsic_store_global_etna:
    case nir_intrinsic_store_global_nv:
+   case nir_intrinsic_store_global_cvt_pan:
+   case nir_intrinsic_store_global_pan:
+   case nir_intrinsic_store_global_psiz_pan:
    case nir_intrinsic_store_urb_lsc_intel:
    case nir_intrinsic_store_scratch:
    case nir_intrinsic_store_scratch_nv:
@@ -1107,7 +1114,9 @@ nir_get_io_offset_src_number(const nir_intrinsic_instr *instr)
    case nir_intrinsic_store_per_vertex_output:
    case nir_intrinsic_store_per_view_output:
    case nir_intrinsic_store_per_primitive_output:
+   case nir_intrinsic_store_global_bounded:
    case nir_intrinsic_store_global_offset:
+   case nir_intrinsic_store_etna:
    case nir_intrinsic_store_ssbo_block_intel:
    case nir_intrinsic_store_urb_vec4_intel:
    case nir_intrinsic_store_buffer_amd:
@@ -1206,6 +1215,7 @@ nir_get_io_index_src_number(const nir_intrinsic_instr *instr)
    case nir_intrinsic_ssbo_atomic:
    case nir_intrinsic_ssbo_atomic_swap:
    case nir_intrinsic_load_ssbo_address:
+   case nir_intrinsic_load_ubo_address_v3d:
    IMG_CASE(load):
    IMG_CASE(store):
    IMG_CASE(sparse_load):
@@ -1256,12 +1266,14 @@ nir_get_io_data_src_number(const nir_intrinsic_instr *intr)
    case nir_intrinsic_store_shared_nv:
    case nir_intrinsic_store_task_payload:
    case nir_intrinsic_store_global:
+   case nir_intrinsic_store_global_bounded:
    case nir_intrinsic_store_global_intel:
    case nir_intrinsic_store_global_block_intel:
    case nir_intrinsic_store_global_amd:
    case nir_intrinsic_store_global_2x32:
-   case nir_intrinsic_store_global_etna:
+   case nir_intrinsic_store_etna:
    case nir_intrinsic_store_global_nv:
+   case nir_intrinsic_store_global_pan:
    case nir_intrinsic_store_scratch:
    case nir_intrinsic_store_scratch_nv:
    case nir_intrinsic_store_scratch_intel:
@@ -1286,6 +1298,8 @@ nir_get_io_data_src_number(const nir_intrinsic_instr *intr)
    case nir_intrinsic_global_atomic:
    case nir_intrinsic_global_atomic_amd:
    case nir_intrinsic_global_atomic_swap:
+   case nir_intrinsic_global_atomic_pan:
+   case nir_intrinsic_global_atomic_swap_pan:
       return 1;
 
    case nir_intrinsic_ssbo_atomic:
@@ -1455,7 +1469,6 @@ nir_lower_io_passes(nir_shader *nir, bool renumber_vs_inputs)
       /* We need to lower all the copy_deref's introduced by lower_io_to-
        * _temporaries before calling nir_lower_io.
        */
-      NIR_PASS(_, nir, nir_split_var_copies);
       NIR_PASS(_, nir, nir_lower_var_copies);
       NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    }

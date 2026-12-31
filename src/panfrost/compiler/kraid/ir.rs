@@ -2,7 +2,7 @@
 // Copyright © 2026 Arm Ltd.
 // SPDX-License-Identifier: MIT
 
-pub use crate::data_type::DataType;
+pub use crate::data_type::{DataType, SmallConstant};
 use crate::data_type::{NumericType, PartialDataType};
 use crate::debug::{DEBUG, DebugFlags};
 pub use crate::flow::FlowCtrl;
@@ -26,18 +26,6 @@ use mesa_util_proc::EnumAsU8;
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::ops::{Deref, DerefMut, Range};
-
-pub struct SmallConstant {
-    pub idx: u8,
-    pub imm32: u32,
-    pub name: &'static str,
-}
-
-impl fmt::Display for SmallConstant {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.name)
-    }
-}
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2209,6 +2197,11 @@ impl BasicBlock {
             .take_while(|instr| BasicBlock::is_prelude_instr(*instr))
     }
 
+    pub fn iter_postlude(&self) -> impl Iterator<Item = &Instr> {
+        let start = self.postlude_start_ip();
+        self.instrs[start..].iter()
+    }
+
     pub fn iter_postlude_mut(&mut self) -> impl Iterator<Item = &mut Instr> {
         let start = self.postlude_start_ip();
         self.instrs[start..].iter_mut()
@@ -2217,6 +2210,16 @@ impl BasicBlock {
     pub fn iter_phi_dsts(&self) -> impl Iterator<Item = &OpPhiDst> {
         self.iter_prelude().filter_map(|instr| {
             if let Op::PhiDst(op) = &instr.op {
+                Some(op.as_ref())
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn iter_phi_srcs(&self) -> impl Iterator<Item = &OpPhiSrc> {
+        self.iter_postlude().filter_map(|instr| {
+            if let Op::PhiSrc(op) = &instr.op {
                 Some(op.as_ref())
             } else {
                 None

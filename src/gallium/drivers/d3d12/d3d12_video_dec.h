@@ -116,6 +116,7 @@ struct d3d12_video_decoder
    ComPtr<ID3D12VideoDecoderHeap>        m_spVideoDecoderHeap;
    ComPtr<ID3D12CommandQueue>            m_spDecodeCommandQueue;
    ComPtr<ID3D12VideoDecodeCommandList1> m_spDecodeCommandList;
+   ComPtr<ID3D12VideoDecodeCommandList4> m_spDecodeCommandList4;
 
    std::vector<D3D12_RESOURCE_BARRIER> m_transitionsBeforeCloseCmdList;
    std::vector<D3D12_RESOURCE_BARRIER> m_transitionsStorage;
@@ -129,6 +130,20 @@ struct d3d12_video_decoder
    GUID                                   m_d3d12DecProfile            = {};
    d3d12_video_decode_profile_type        m_d3d12DecProfileType        = {};
    uint                                   m_ConfigDecoderSpecificFlags = 0u;
+
+   struct DecodeConversionSupportCache
+   {
+      bool                             valid            = false;
+      bool                             supported        = false;
+      D3D12_VIDEO_DECODE_CONFIGURATION configuration    = {};
+      uint32_t                         decodeWidth      = 0u;
+      uint32_t                         decodeHeight     = 0u;
+      DXGI_FORMAT                      decodeFormat     = DXGI_FORMAT_UNKNOWN;
+      DXGI_COLOR_SPACE_TYPE            decodeColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+      DXGI_FORMAT                      outputFormat     = DXGI_FORMAT_UNKNOWN;
+      DXGI_COLOR_SPACE_TYPE            outputColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+   };
+   DecodeConversionSupportCache m_decodeConversionSupportCache;
 
    ///
    /// Current frame tracked state

@@ -10,6 +10,7 @@ libteflon = shared_library(
     driver_etnaviv,
     driver_rocket,
     driver_ethosu,
+    driver_earthqaic,
     idep_nir,
     idep_mesautil,
   ],
@@ -68,6 +69,8 @@ if with_tests
     'tflite-ref-ops.cc',
     dependencies : [ idep_mesautil, idep_gtest ],
     link_with : [ tensorflow_lite ],
+    # Ask mold to keep weak references that are undefined by the stub library
+    link_args : cpp.get_supported_link_arguments('-Wl,-z,dynamic-undefined-weak'),
     include_directories : [ inc_include, inc_util ],
   )
 endif

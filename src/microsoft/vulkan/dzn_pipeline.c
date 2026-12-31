@@ -422,6 +422,7 @@ dzn_pipeline_compile_shader(struct dzn_device *device,
       container_of(device->vk.physical, struct dzn_physical_device, vk);
    struct nir_to_dxil_options opts = {
       .environment = DXIL_ENVIRONMENT_VULKAN,
+      .vulkan_bindless = device->bindless,
       .lower_fp32_compare_select = pdev->desc.vendor_id == 0x10de,
       .lower_int16 = !pdev->options4.Native16BitShaderOpsSupported &&
       /* Don't lower 16-bit types if they can only come from min-precision */
@@ -1506,14 +1507,15 @@ translate_stencil_test(struct dzn_graphics_pipeline *pipeline,
    else
       pipeline->zsa.stencil_test.back.compare_mask = 0;
 
+   bool depth_test = out->DepthEnable && in_zsa->depthTestEnable;
    bool back_wr_uses_ref =
       !(in->pRasterizationState->cullMode & VK_CULL_MODE_BACK_BIT) &&
       ((in_zsa->back.compareOp != VK_COMPARE_OP_ALWAYS &&
         in_zsa->back.failOp == VK_STENCIL_OP_REPLACE) ||
        (in_zsa->back.compareOp != VK_COMPARE_OP_NEVER &&
-        (!in_zsa->depthTestEnable || in_zsa->depthCompareOp != VK_COMPARE_OP_NEVER) &&
+        (!depth_test || in_zsa->depthCompareOp != VK_COMPARE_OP_NEVER) &&
         in_zsa->back.passOp == VK_STENCIL_OP_REPLACE) ||
-       (in_zsa->depthTestEnable &&
+       (depth_test &&
         in_zsa->depthCompareOp != VK_COMPARE_OP_ALWAYS &&
         in_zsa->back.depthFailOp == VK_STENCIL_OP_REPLACE));
    bool front_wr_uses_ref =
@@ -1521,9 +1523,9 @@ translate_stencil_test(struct dzn_graphics_pipeline *pipeline,
       ((in_zsa->front.compareOp != VK_COMPARE_OP_ALWAYS &&
         in_zsa->front.failOp == VK_STENCIL_OP_REPLACE) ||
        (in_zsa->front.compareOp != VK_COMPARE_OP_NEVER &&
-        (!in_zsa->depthTestEnable || in_zsa->depthCompareOp != VK_COMPARE_OP_NEVER) &&
+        (!depth_test || in_zsa->depthCompareOp != VK_COMPARE_OP_NEVER) &&
         in_zsa->front.passOp == VK_STENCIL_OP_REPLACE) ||
-       (in_zsa->depthTestEnable &&
+       (depth_test &&
         in_zsa->depthCompareOp != VK_COMPARE_OP_ALWAYS &&
         in_zsa->front.depthFailOp == VK_STENCIL_OP_REPLACE));
 
@@ -1563,7 +1565,6 @@ dzn_graphics_pipeline_translate_zsa(struct dzn_device *device,
       in->pRasterizationState;
    const VkPipelineDepthStencilStateCreateInfo *in_zsa =
       in_rast->rasterizerDiscardEnable ? NULL : in->pDepthStencilState;
-   const VkPipelineRenderingCreateInfo *ri = vk_find_struct_const(in, PIPELINE_RENDERING_CREATE_INFO);
 
    if (!in_zsa ||
        in_rast->cullMode == VK_CULL_MODE_FRONT_AND_BACK) {
@@ -1583,25 +1584,29 @@ dzn_graphics_pipeline_translate_zsa(struct dzn_device *device,
    D3D12_DEPTH_STENCIL_DESC2 desc;
    memset(&desc, 0, sizeof(desc));
 
-   bool has_no_depth = ri && ri->depthAttachmentFormat == VK_FORMAT_UNDEFINED;
-   bool has_no_stencil = ri && ri->stencilAttachmentFormat == VK_FORMAT_UNDEFINED;
+   const VkPipelineRenderingCreateInfo *ri =
+      vk_get_pipeline_rendering_create_info(in);
+   bool has_depth = ri && ri->depthAttachmentFormat != VK_FORMAT_UNDEFINED;
+   bool has_stencil = ri && ri->stencilAttachmentFormat != VK_FORMAT_UNDEFINED;
 
-   desc.DepthEnable = !has_no_depth &&
+   desc.DepthEnable = has_depth &&
       (in_zsa->depthTestEnable || in_zsa->depthBoundsTestEnable);
    if (desc.DepthEnable) {
       desc.DepthWriteMask =
-         in_zsa->depthWriteEnable ?
+         (in_zsa->depthTestEnable && in_zsa->depthWriteEnable) ?
          D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
       desc.DepthFunc =
          in_zsa->depthTestEnable ?
          dzn_translate_compare_op(in_zsa->depthCompareOp) :
          D3D12_COMPARISON_FUNC_ALWAYS;
    }
-   pipeline->zsa.depth_bounds.enable = in_zsa->depthBoundsTestEnable;
-   pipeline->zsa.depth_bounds.min = in_zsa->minDepthBounds;
-   pipeline->zsa.depth_bounds.max = in_zsa->maxDepthBounds;
-   desc.DepthBoundsTestEnable = in_zsa->depthBoundsTestEnable;
-   desc.StencilEnable = in_zsa->stencilTestEnable && !has_no_stencil;
+   desc.DepthBoundsTestEnable = has_depth && in_zsa->depthBoundsTestEnable;
+   if (desc.DepthBoundsTestEnable) {
+      pipeline->zsa.depth_bounds.enable = true;
+      pipeline->zsa.depth_bounds.min = in_zsa->minDepthBounds;
+      pipeline->zsa.depth_bounds.max = in_zsa->maxDepthBounds;
+   }
+   desc.StencilEnable = has_stencil && in_zsa->stencilTestEnable;
    if (desc.StencilEnable) {
       desc.FrontFace.StencilFailOp = translate_stencil_op(in_zsa->front.failOp);
       desc.FrontFace.StencilDepthFailOp = translate_stencil_op(in_zsa->front.depthFailOp);
@@ -1724,7 +1729,9 @@ translate_logic_op(VkLogicOp in)
 static void
 dzn_graphics_pipeline_translate_blend(struct dzn_graphics_pipeline *pipeline,
                                       D3D12_PIPELINE_STATE_STREAM_DESC *out,
-                                      const VkGraphicsPipelineCreateInfo *in)
+                                      const VkGraphicsPipelineCreateInfo *in,
+                                      const DXGI_FORMAT *rt_fmts,
+                                      uint32_t rt_count)
 {
    const VkPipelineRasterizationStateCreateInfo *in_rast =
       in->pRasterizationState;
@@ -1751,17 +1758,31 @@ dzn_graphics_pipeline_translate_blend(struct dzn_graphics_pipeline *pipeline,
           sizeof(pipeline->blend.constants));
 
    for (uint32_t i = 0; i < in_blend->attachmentCount; i++) {
-      if (i > 0 &&
-          memcmp(&in_blend->pAttachments[i - 1], &in_blend->pAttachments[i],
-                 sizeof(*in_blend->pAttachments)) != 0)
-         desc->IndependentBlendEnable = true;
+      bool is_r9g9b9e5 =
+         i < rt_count && rt_fmts[i] == DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+      bool r9g9b9e5_disable_write =
+         is_r9g9b9e5 &&
+         !(in_blend->pAttachments[i].colorWriteMask &
+           (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT));
 
+      /* D3D12 requires RenderTargetWriteMask == ALL for R9G9B9E5_SHAREDEXP
+       * (for the shared exponent); emulate RGB-masked writes (0x0/0x8 per
+       * VUID-VkGraphicsPipelineCreateInfo-None-09043) via 0*src + 1*dst blend.
+       */
       desc->RenderTarget[i].BlendEnable =
-         in_blend->pAttachments[i].blendEnable;
+         r9g9b9e5_disable_write || in_blend->pAttachments[i].blendEnable;
       desc->RenderTarget[i].RenderTargetWriteMask =
+         is_r9g9b9e5 ? D3D12_COLOR_WRITE_ENABLE_ALL :
          in_blend->pAttachments[i].colorWriteMask;
 
-      if (in_blend->logicOpEnable) {
+      if (r9g9b9e5_disable_write) {
+         desc->RenderTarget[i].SrcBlend = D3D12_BLEND_ZERO;
+         desc->RenderTarget[i].DestBlend = D3D12_BLEND_ONE;
+         desc->RenderTarget[i].BlendOp = D3D12_BLEND_OP_ADD;
+         desc->RenderTarget[i].SrcBlendAlpha = D3D12_BLEND_ZERO;
+         desc->RenderTarget[i].DestBlendAlpha = D3D12_BLEND_ONE;
+         desc->RenderTarget[i].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+      } else if (in_blend->logicOpEnable) {
          desc->RenderTarget[i].LogicOpEnable = true;
          desc->RenderTarget[i].LogicOp = logicop;
       } else {
@@ -1778,6 +1799,11 @@ dzn_graphics_pipeline_translate_blend(struct dzn_graphics_pipeline *pipeline,
          desc->RenderTarget[i].BlendOpAlpha =
             translate_blend_op(in_blend->pAttachments[i].alphaBlendOp);
       }
+
+      if (i > 0 &&
+          memcmp(&desc->RenderTarget[i - 1], &desc->RenderTarget[i],
+                 sizeof(desc->RenderTarget[i])) != 0)
+         desc->IndependentBlendEnable = true;
    }
 }
 
@@ -1795,6 +1821,7 @@ dzn_pipeline_init(struct dzn_pipeline *pipeline,
    pipeline->root.sets_param_count = layout->root.sets_param_count;
    pipeline->root.sysval_cbv_param_idx = layout->root.sysval_cbv_param_idx;
    pipeline->root.push_constant_cbv_param_idx = layout->root.push_constant_cbv_param_idx;
+   pipeline->root.push_constant_size = layout->root.push_constant_size;
    pipeline->root.dynamic_buffer_bindless_param_idx = layout->root.dynamic_buffer_bindless_param_idx;
    STATIC_ASSERT(sizeof(pipeline->root.type) == sizeof(layout->root.type));
    memcpy(pipeline->root.type, layout->root.type, sizeof(pipeline->root.type));
@@ -1964,13 +1991,16 @@ dzn_graphics_pipeline_create(struct dzn_device *device,
             pipeline->zsa.depth_bounds.dynamic = true;
             break;
          case VK_DYNAMIC_STATE_DEPTH_BIAS:
-            pipeline->zsa.dynamic_depth_bias = true;
-            if (pdev->options16.DynamicDepthBiasSupported) {
-               *flags |= D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS;
-            } else {
-               ret = dzn_graphics_pipeline_prepare_for_variants(device, pipeline);
-               if (ret)
-                  goto out;
+            if (pCreateInfo->pRasterizationState &&
+                pCreateInfo->pRasterizationState->depthBiasEnable) {
+               pipeline->zsa.dynamic_depth_bias = true;
+               if (pdev->options16.DynamicDepthBiasSupported) {
+                  *flags |= D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS;
+               } else {
+                  ret = dzn_graphics_pipeline_prepare_for_variants(device, pipeline);
+                  if (ret)
+                     goto out;
+               }
             }
             break;
          case VK_DYNAMIC_STATE_LINE_WIDTH:
@@ -1988,7 +2018,6 @@ dzn_graphics_pipeline_create(struct dzn_device *device,
    dzn_graphics_pipeline_translate_rast(device, pipeline, stream_desc, pCreateInfo);
    dzn_graphics_pipeline_translate_ms(pipeline, stream_desc, pCreateInfo);
    dzn_graphics_pipeline_translate_zsa(device, pipeline, stream_desc, pCreateInfo);
-   dzn_graphics_pipeline_translate_blend(pipeline, stream_desc, pCreateInfo);
 
    unsigned view_mask = 0;
    if (pass) {
@@ -2026,15 +2055,24 @@ dzn_graphics_pipeline_create(struct dzn_device *device,
       view_mask = ri->viewMask;
    }
 
-   if (color_count > 0) {
+   uint32_t rt_count = 0;
+   DXGI_FORMAT rt_fmts[MAX_RTS] = { 0 };
+   for (uint32_t i = 0; i < color_count; i++) {
+      rt_fmts[i] =
+         dzn_image_get_dxgi_format(pdev, color_fmts[i],
+                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                   VK_IMAGE_ASPECT_COLOR_BIT);
+      if (rt_fmts[i] != DXGI_FORMAT_UNKNOWN)
+         rt_count = i + 1;
+   }
+
+   dzn_graphics_pipeline_translate_blend(pipeline, stream_desc, pCreateInfo,
+                                         rt_fmts, rt_count);
+
+   if (rt_count > 0) {
       d3d12_gfx_pipeline_state_stream_new_desc(stream_desc, RENDER_TARGET_FORMATS, struct D3D12_RT_FORMAT_ARRAY, rts);
-      rts->NumRenderTargets = color_count;
-      for (uint32_t i = 0; i < color_count; i++) {
-         rts->RTFormats[i] =
-            dzn_image_get_dxgi_format(pdev, color_fmts[i],
-                                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                                      VK_IMAGE_ASPECT_COLOR_BIT);
-      }
+      rts->NumRenderTargets = rt_count;
+      memcpy(rts->RTFormats, rt_fmts, sizeof(rt_fmts[0]) * rt_count);
    }
 
    if (zs_fmt != VK_FORMAT_UNDEFINED) {
@@ -2446,9 +2484,15 @@ dzn_compute_pipeline_destroy(struct dzn_compute_pipeline *pipeline,
    vk_free2(&pipeline->base.base.device->alloc, alloc, pipeline);
 }
 
+struct dzn_cached_compute_pipeline_header {
+   uint32_t local_size[3];
+   uint8_t dxil_hash[BLAKE3_KEY_LEN];
+};
+
 static VkResult
-dzn_pipeline_cache_lookup_compute_pipeline(struct vk_pipeline_cache *cache,
-                                           uint8_t *pipeline_hash,
+dzn_pipeline_cache_lookup_compute_pipeline(struct dzn_compute_pipeline *pipeline,
+                                           struct vk_pipeline_cache *cache,
+                                           const uint8_t *pipeline_hash,
                                            D3D12_PIPELINE_STATE_STREAM_DESC *stream_desc,
                                            D3D12_SHADER_BYTECODE *dxil,
                                            bool *cache_hit)
@@ -2458,9 +2502,7 @@ dzn_pipeline_cache_lookup_compute_pipeline(struct vk_pipeline_cache *cache,
    if (!cache)
       return VK_SUCCESS;
 
-   struct vk_pipeline_cache_object *cache_obj = NULL;
-
-   cache_obj =
+   struct vk_pipeline_cache_object *cache_obj =
       vk_pipeline_cache_lookup_object(cache, pipeline_hash, BLAKE3_KEY_LEN,
                                       &dzn_cached_blob_ops,
                                       NULL);
@@ -2469,19 +2511,24 @@ dzn_pipeline_cache_lookup_compute_pipeline(struct vk_pipeline_cache *cache,
 
    struct dzn_cached_blob *cached_blob =
       container_of(cache_obj, struct dzn_cached_blob, base);
+   VkResult ret = VK_SUCCESS;
 
-   assert(cached_blob->size == BLAKE3_KEY_LEN);
+   if (cached_blob->size != sizeof(struct dzn_cached_compute_pipeline_header))
+      goto out;
 
-   const uint8_t *dxil_hash = cached_blob->data;
+   struct dzn_cached_compute_pipeline_header info;
+   memcpy(&info, cached_blob->data, sizeof(info));
+
    mesa_shader_stage stage;
-
-   VkResult ret =
-      dzn_pipeline_cache_lookup_dxil_shader(cache, dxil_hash, &stage, dxil);
-
+   ret = dzn_pipeline_cache_lookup_dxil_shader(cache, info.dxil_hash, &stage, dxil);
    if (ret != VK_SUCCESS || stage == MESA_SHADER_NONE)
       goto out;
 
    assert(stage == MESA_SHADER_COMPUTE);
+
+   pipeline->local_size.x = MAX2(info.local_size[0], 1);
+   pipeline->local_size.y = MAX2(info.local_size[1], 1);
+   pipeline->local_size.z = MAX2(info.local_size[2], 1);
 
    d3d12_compute_pipeline_state_stream_new_desc(stream_desc, CS, D3D12_SHADER_BYTECODE, slot);
    *slot = *dxil;
@@ -2493,19 +2540,24 @@ out:
 }
 
 static void
-dzn_pipeline_cache_add_compute_pipeline(struct vk_pipeline_cache *cache,
-                                        uint8_t *pipeline_hash,
-                                        uint8_t *dxil_hash)
+dzn_pipeline_cache_add_compute_pipeline(const struct dzn_compute_pipeline *pipeline,
+                                        struct vk_pipeline_cache *cache,
+                                        const uint8_t *pipeline_hash,
+                                        const uint8_t *dxil_hash)
 {
+   struct dzn_cached_compute_pipeline_header info = {
+      .local_size = {
+         pipeline->local_size.x,
+         pipeline->local_size.y,
+         pipeline->local_size.z,
+      },
+   };
+   memcpy(info.dxil_hash, dxil_hash, BLAKE3_KEY_LEN);
+
    struct vk_pipeline_cache_object *cache_obj =
-      dzn_cached_blob_create(cache->base.device, pipeline_hash, NULL, BLAKE3_KEY_LEN);
+      dzn_cached_blob_create(cache->base.device, pipeline_hash, &info, sizeof(info));
    if (!cache_obj)
       return;
-
-   struct dzn_cached_blob *cached_blob =
-      container_of(cache_obj, struct dzn_cached_blob, base);
-
-   memcpy((void *)cached_blob->data, dxil_hash, BLAKE3_KEY_LEN);
 
    cache_obj = vk_pipeline_cache_add_object(cache, cache_obj);
    vk_pipeline_cache_object_unref(cache->base.device, cache_obj);
@@ -2538,7 +2590,7 @@ dzn_compute_pipeline_compile_shader(struct dzn_device *device,
       _mesa_blake3_final(&pipeline_hash_ctx, pipeline_hash);
 
       bool cache_hit = false;
-      ret = dzn_pipeline_cache_lookup_compute_pipeline(cache, pipeline_hash,
+      ret = dzn_pipeline_cache_lookup_compute_pipeline(pipeline, cache, pipeline_hash,
                                                        stream_desc, shader,
                                                        &cache_hit);
       if (ret != VK_SUCCESS || cache_hit)
@@ -2566,6 +2618,10 @@ dzn_compute_pipeline_compile_shader(struct dzn_device *device,
    if (ret != VK_SUCCESS)
       return ret;
 
+   pipeline->local_size.x = MAX2(nir->info.workgroup_size[0], 1);
+   pipeline->local_size.y = MAX2(nir->info.workgroup_size[1], 1);
+   pipeline->local_size.z = MAX2(nir->info.workgroup_size[2], 1);
+
    uint8_t bindings_hash[BLAKE3_KEY_LEN], dxil_hash[BLAKE3_KEY_LEN];
 
    NIR_PASS(_, nir, adjust_var_bindings, device, layout, cache ? bindings_hash : NULL);
@@ -2589,7 +2645,7 @@ dzn_compute_pipeline_compile_shader(struct dzn_device *device,
          assert(stage == MESA_SHADER_COMPUTE);
          d3d12_compute_pipeline_state_stream_new_desc(stream_desc, CS, D3D12_SHADER_BYTECODE, cs);
          *cs = *shader;
-         dzn_pipeline_cache_add_compute_pipeline(cache, pipeline_hash, dxil_hash);
+         dzn_pipeline_cache_add_compute_pipeline(pipeline, cache, pipeline_hash, dxil_hash);
          goto out;
       }
    }
@@ -2603,7 +2659,7 @@ dzn_compute_pipeline_compile_shader(struct dzn_device *device,
 
    if (cache) {
       dzn_pipeline_cache_add_dxil_shader(cache, dxil_hash, MESA_SHADER_COMPUTE, shader);
-      dzn_pipeline_cache_add_compute_pipeline(cache, pipeline_hash, dxil_hash);
+      dzn_pipeline_cache_add_compute_pipeline(pipeline, cache, pipeline_hash, dxil_hash);
    }
 
 out:

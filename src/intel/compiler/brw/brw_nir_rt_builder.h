@@ -238,12 +238,32 @@ brw_nir_rt_store_scratch(nir_builder *b, uint32_t offset, unsigned align,
 static inline void
 brw_nir_btd_spawn(nir_builder *b, nir_def *record_addr)
 {
+   /* Make sure any writes to the bindless thread's software stack are visible
+    * to all EUs within the DSS before resorting.
+    */
+   nir_barrier(b, .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_RELEASE,
+               .memory_modes = nir_var_mem_global);
+
    nir_btd_spawn_intel(b, nir_load_btd_global_arg_addr_intel(b), record_addr);
 }
 
 static inline void
 brw_nir_btd_retire(nir_builder *b)
 {
+   /* Even though the stack id is being retired, a new thread could pick it up
+    * before all previous writes have landed, which could cause a WaW hazard.
+    *
+    * We shouldn't normally have to deal with this since the invocation that
+    * retires the bindless thread shouldn't have anything to write to the
+    * stack, but if the retiring shader also has any dead ray payload writes
+    * that aren't getting correctly DCE'd, the dead payload writes from the
+    * application itself could introduce a subtle WaW hazard.
+    */
+   nir_barrier(b, .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_RELEASE,
+               .memory_modes = nir_var_mem_global);
+
    nir_btd_retire_intel(b);
 }
 
@@ -262,37 +282,59 @@ brw_nir_btd_return(struct nir_builder *b)
 }
 
 static inline nir_def *
-brw_nir_trace_ray(nir_builder *b,
+brw_nir_trace_ray_with_stack_id(nir_builder *b,
                   nir_def *globals,
                   nir_def *bvh_level,
                   nir_def *trace_ray_control,
                   bool synchronous,
-                  bool efficient_64bit,
-                  const struct intel_device_info *devinfo)
+                  bool use_efficient_64bit,
+                  const struct intel_device_info *devinfo,
+                  nir_def *sync_stack_id)
 {
    nir_def *payload_ldw = nir_bfi(b,
                                   nir_imm_int(b, INTEL_MASK(10, 8)),
                                   nir_u2u32(b, trace_ray_control),
                                   nir_u2u32(b, bvh_level));
 
+   /* Make sure all the previous RT structure writes are visible to the RT
+    * fixed function within the DSS.
+    */
+   nir_barrier(b, .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_RELEASE,
+               .memory_modes = nir_var_mem_global);
+
+   /* e64 synchronous TraceRay needs the same explicit stack ID used by
+    * software to address the query stack.
+    */
+   if (synchronous && use_efficient_64bit) {
+      if (!sync_stack_id)
+         sync_stack_id = brw_load_eu_thread_simd(b, devinfo);
+      payload_ldw = nir_bfi(b, nir_imm_int(b, 0x0fff0000),
+                            sync_stack_id, payload_ldw);
+   }
+
    return nir_trace_ray_intel(
       b, devinfo->ver >= 35 ? 16 : 32,
-      efficient_64bit ?
-      /* BSpec 73321 */
-      (synchronous ? globals : nir_ior_imm(b, globals, 0x1)) :
+      /* Bspec 73321: leave StkAddrMode clear to use the opcode's default
+       * addressing. The override is invalid on async TraceRay.
+       */
       globals,
       /* ATSM PRMs, Volume 2d: Command Reference: Structures, Trace Ray Message
        *    "The maximum number of StackIDs can be 2^11 - 1."
-       * Xe2+, Bspec 64643:
-       *    "StackID": The maximum number of StackIDs can be 2^12- 1.
        *
-       * When doing synchronous traversal, the HW implicitly computes the
-       * stack_id using the following formula :
+       * The legacy synchronous stack ID is described as:
        *
        *    EUID[3:0] & THREAD_ID[2:0] & SIMD_LANE_ID[3:0]
        *
-       * Only in the asynchronous case we need to set the stack_id given from
-       * the payload register.
+       * Xe2+, Bspec 64643:
+       *    "StackID": The maximum number of StackIDs can be 2^12 - 1.
+       *
+       * Platform-specific synchronous stack ID formulas are documented in
+       * Bspec 56936 and implemented by brw_load_eu_thread_simd().
+       * In e64 mode, software supplies that ID explicitly above so that
+       * traversal and software stack addressing use the same stack.
+       *
+       * Asynchronous traversal uses the stack ID assigned by BTD.
        */
       synchronous ? payload_ldw :
       nir_bfi(b,
@@ -300,6 +342,17 @@ brw_nir_trace_ray(nir_builder *b,
               nir_u2u32(b, nir_load_btd_stack_id_intel(b)),
               payload_ldw),
       .synchronous = synchronous);
+}
+
+static inline nir_def *
+brw_nir_trace_ray(nir_builder *b, nir_def *globals, nir_def *bvh_level,
+                  nir_def *trace_ray_control, bool synchronous,
+                  bool use_efficient_64bit,
+                  const struct intel_device_info *devinfo)
+{
+   return brw_nir_trace_ray_with_stack_id(b, globals, bvh_level,
+                                          trace_ray_control, synchronous,
+                                          use_efficient_64bit, devinfo, NULL);
 }
 
 static inline void
@@ -333,11 +386,17 @@ brw_nir_rt_sw_hotzone_addr(nir_builder *b,
                       nir_i2i64(b, offset32));
 }
 
-static inline nir_def *
+struct brw_nir_rt_stack {
+   nir_def *base;
+   bool sector_layout;
+};
+
+static inline struct brw_nir_rt_stack
 brw_nir_rt_sync_stack_addr(nir_builder *b,
                            nir_def *base_mem_addr,
                            nir_def *num_dss_rt_stacks,
-                           const struct intel_device_info *devinfo)
+                           const struct intel_device_info *devinfo,
+                           bool sector_layout, nir_def *id)
 {
    /* Bspec 47547 (Xe) and 56936 (Xe2+) say:
     *    For Ray queries (Synchronous Ray Tracing), the formula is similar but
@@ -353,19 +412,32 @@ brw_nir_rt_sync_stack_addr(nir_builder *b,
     * However, on HSD 14020275151 it's clarified that the HW uses
     * NUM_SYNC_STACKID_PER_DSS instead.
     */
+   nir_def *end_id = sector_layout ?
+      nir_iadd_imm(b, nir_iand_imm(b, id, -BRW_RT_STACK_GROUP_SIZE),
+                   BRW_RT_STACK_GROUP_SIZE) :
+      nir_iadd_imm(b, id, 1);
    nir_def *offset32 =
       nir_imul(b,
                nir_iadd(b,
                         nir_imul(b, brw_load_btd_dss_id(b, devinfo),
                                     num_dss_rt_stacks),
-                        nir_iadd_imm(b, brw_nir_rt_sync_stack_id(b, devinfo), 1)),
+                        end_id),
                nir_imm_int(b, BRW_RT_SIZEOF_RAY_QUERY));
-   return nir_isub(b, base_mem_addr, nir_u2u64(b, offset32));
+   if (sector_layout) {
+      nir_def *lane = nir_iand_imm(b, id, BRW_RT_STACK_GROUP_SIZE - 1);
+      offset32 = nir_isub(b, offset32,
+         nir_imul_imm(b, lane, BRW_RT_STACK_SECTOR_LANE_STRIDE));
+   }
+   return (struct brw_nir_rt_stack) {
+      nir_isub(b, base_mem_addr, nir_u2u64(b, offset32)),
+      sector_layout,
+   };
 }
 
 static inline nir_def *
-brw_nir_rt_stack_addr(nir_builder *b,
-                      const struct intel_device_info *devinfo)
+brw_nir_rt_async_stack_offset(nir_builder *b,
+                              const struct intel_device_info *devinfo,
+                              bool sector_layout, unsigned lane_stride)
 {
    /* From the BSpec "Address Computation for Memory Based Data Structures:
     * Ray and TraversalStack (Async Ray Tracing)":
@@ -377,56 +449,75 @@ brw_nir_rt_stack_addr(nir_builder *b,
     * We assume that we can calculate a 32-bit offset first and then add it
     * to the 64-bit base address at the end.
     */
-   nir_def *offset32 =
-      nir_imul(b, brw_nir_rt_async_stack_id(b, devinfo),
-                  nir_load_ray_hw_stack_size_intel(b));
-   return nir_iadd(b, nir_load_ray_base_mem_addr_intel(b),
-                      nir_u2u64(b, offset32));
+   nir_def *id = brw_nir_rt_async_stack_id(b, devinfo);
+   nir_def *stride = nir_load_ray_hw_stack_size_intel(b);
+   if (!sector_layout)
+      return nir_imul(b, id, stride);
+
+   nir_def *group = nir_iand_imm(b, id, -BRW_RT_STACK_GROUP_SIZE);
+   nir_def *lane = nir_iand_imm(b, id, BRW_RT_STACK_GROUP_SIZE - 1);
+   return nir_iadd(b, nir_imul(b, group, stride),
+                   nir_imul_imm(b, lane, lane_stride));
+}
+
+static inline struct brw_nir_rt_stack
+brw_nir_rt_stack_addr(nir_builder *b,
+                      const struct intel_device_info *devinfo,
+                      bool sector_layout)
+{
+   nir_def *offset32 = brw_nir_rt_async_stack_offset(
+      b, devinfo, sector_layout, BRW_RT_STACK_SECTOR_LANE_STRIDE);
+   return (struct brw_nir_rt_stack) {
+      nir_iadd(b, nir_load_ray_base_mem_addr_intel(b), nir_u2u64(b, offset32)),
+      sector_layout,
+   };
 }
 
 static inline nir_def *
 brw_nir_rt_mem_hit_addr_from_addr(nir_builder *b,
-                        nir_def *stack_addr,
+                        struct brw_nir_rt_stack stack,
                         bool committed)
 {
-   return nir_iadd_imm(b, stack_addr, committed ? 0 : BRW_RT_SIZEOF_HIT_INFO);
+   return nir_iadd_imm(b, stack.base, brw_rt_stack_hit_offset(stack.sector_layout, committed));
 }
 
 static inline nir_def *
 brw_nir_rt_mem_hit_addr(nir_builder *b,
                         bool committed,
-                        const struct intel_device_info *devinfo)
+                        const struct intel_device_info *devinfo,
+                        bool sector_layout)
 {
-   return nir_iadd_imm(b, brw_nir_rt_stack_addr(b, devinfo),
-                          committed ? 0 : BRW_RT_SIZEOF_HIT_INFO);
+   return brw_nir_rt_mem_hit_addr_from_addr(
+      b, brw_nir_rt_stack_addr(b, devinfo, sector_layout), committed);
 }
 
 static inline nir_def *
 brw_nir_rt_hit_attrib_data_addr(nir_builder *b,
                                 bool committed,
-                                const struct intel_device_info *devinfo)
+                                const struct intel_device_info *devinfo,
+                                bool sector_layout)
 {
-   return nir_iadd_imm(b, brw_nir_rt_stack_addr(b, devinfo),
-                          BRW_RT_OFFSETOF_HIT_ATTRIB_DATA +
-                          (committed ? 0 : BRW_RT_SIZEOF_HIT_ATTRIB_DATA));
+   /* Keep the software only hit attributes after all four interleaved HW stacks. */
+   nir_def *offset32 = brw_nir_rt_async_stack_offset(
+      b, devinfo, sector_layout, 2 * BRW_RT_SIZEOF_HIT_ATTRIB_DATA);
+   const unsigned offset = BRW_RT_OFFSETOF_HIT_ATTRIB_DATA *
+                           (sector_layout ? BRW_RT_STACK_GROUP_SIZE : 1) +
+                           (committed ? 0 : BRW_RT_SIZEOF_HIT_ATTRIB_DATA);
+   return nir_iadd(b, nir_load_ray_base_mem_addr_intel(b),
+                      nir_u2u64(b, nir_iadd_imm(b, offset32, offset)));
 }
 
 static inline nir_def *
 brw_nir_rt_mem_ray_addr(nir_builder *b,
-                        nir_def *stack_addr,
+                        struct brw_nir_rt_stack stack,
                         enum brw_rt_bvh_level bvh_level)
 {
-   /* From the BSpec "Address Computation for Memory Based Data Structures:
-    * Ray and TraversalStack (Async Ray Tracing)":
-    *
-    *    rayBase = stackBase + sizeof(HitInfo) * 2 // 64B aligned
-    *    rayPtr  = rayBase + bvhLevel * sizeof(Ray); // 64B aligned
-    *
+   /* BSpec 56936 defines linear ray records 64B apart and sector layout
+    * ray records 512B apart.
     * In Vulkan, we always have exactly two levels of BVH: World and Object.
     */
-   uint32_t offset = BRW_RT_SIZEOF_HIT_INFO * 2 +
-                     bvh_level * BRW_RT_SIZEOF_RAY;
-   return nir_iadd_imm(b, stack_addr, offset);
+   assert(bvh_level < BRW_RT_MAX_BVH_LEVELS);
+   return nir_iadd_imm(b, stack.base, brw_rt_stack_ray_offset(stack.sector_layout, bvh_level));
 }
 
 static inline nir_def *
@@ -648,7 +739,7 @@ struct brw_nir_rt_mem_hit_defs {
  */
 static inline nir_def *
 brw_nir_rt_load_tri_bary_from_addr(nir_builder *b,
-                                   nir_def *stack_addr,
+                                   struct brw_nir_rt_stack stack_addr,
                                    bool committed,
                                    const struct intel_device_info *devinfo)
 {
@@ -672,7 +763,7 @@ brw_nir_rt_load_tri_bary_from_addr(nir_builder *b,
 static inline void
 brw_nir_rt_load_mem_hit_from_addr(nir_builder *b,
                                   struct brw_nir_rt_mem_hit_defs *defs,
-                                  nir_def *stack_addr,
+                                  struct brw_nir_rt_stack stack_addr,
                                   bool committed,
                                   const struct intel_device_info *devinfo)
 {
@@ -718,9 +809,10 @@ static inline void
 brw_nir_rt_load_mem_hit(nir_builder *b,
                         struct brw_nir_rt_mem_hit_defs *defs,
                         bool committed,
-                        const struct intel_device_info *devinfo)
+                        const struct intel_device_info *devinfo,
+                        bool sector_layout)
 {
-   brw_nir_rt_load_mem_hit_from_addr(b, defs, brw_nir_rt_stack_addr(b, devinfo),
+   brw_nir_rt_load_mem_hit_from_addr(b, defs, brw_nir_rt_stack_addr(b, devinfo, sector_layout),
                                      committed, devinfo);
 }
 
@@ -745,7 +837,7 @@ brw_nir_memcpy_global(nir_builder *b,
 }
 
 static inline nir_def *
-brw_nir_rt_query_done(nir_builder *b, nir_def *stack_addr,
+brw_nir_rt_query_done(nir_builder *b, struct brw_nir_rt_stack stack_addr,
                       const struct intel_device_info *devinfo)
 {
    struct brw_nir_rt_mem_hit_defs hit_in = {};
@@ -767,7 +859,7 @@ brw_nir_rt_set_dword_bit_at(nir_builder *b,
 }
 
 static inline void
-brw_nir_rt_query_mark_done(nir_builder *b, nir_def *stack_addr)
+brw_nir_rt_query_mark_done(nir_builder *b, struct brw_nir_rt_stack stack_addr)
 {
    brw_nir_rt_set_dword_bit_at(b,
                                brw_nir_rt_mem_hit_addr_from_addr(b, stack_addr,
@@ -779,7 +871,7 @@ brw_nir_rt_query_mark_done(nir_builder *b, nir_def *stack_addr)
  * bit is located.
  */
 static inline void
-brw_nir_rt_query_mark_init(nir_builder *b, nir_def *stack_addr)
+brw_nir_rt_query_mark_init(nir_builder *b, struct brw_nir_rt_stack stack_addr)
 {
    nir_def *dword_addr;
 
@@ -797,7 +889,7 @@ brw_nir_rt_query_mark_init(nir_builder *b, nir_def *stack_addr)
  * structure, just adding the valid bit.
  */
 static inline void
-brw_nir_rt_commit_hit_addr(nir_builder *b, nir_def *stack_addr)
+brw_nir_rt_commit_hit_addr(nir_builder *b, struct brw_nir_rt_stack stack_addr)
 {
    nir_def *dst_addr =
       brw_nir_rt_mem_hit_addr_from_addr(b, stack_addr, true /* committed */);
@@ -829,14 +921,15 @@ brw_nir_rt_commit_hit_addr(nir_builder *b, nir_def *stack_addr)
 
 static inline void
 brw_nir_rt_commit_hit(nir_builder *b,
-                      const struct intel_device_info *devinfo)
+                      const struct intel_device_info *devinfo, bool sector_layout)
 {
-   nir_def *stack_addr = brw_nir_rt_stack_addr(b, devinfo);
+   struct brw_nir_rt_stack stack_addr = brw_nir_rt_stack_addr(b, devinfo, sector_layout);
    brw_nir_rt_commit_hit_addr(b, stack_addr);
 }
 
 static inline void
-brw_nir_rt_generate_hit_addr(nir_builder *b, nir_def *stack_addr, nir_def *t_val)
+brw_nir_rt_generate_hit_addr(nir_builder *b, struct brw_nir_rt_stack stack_addr,
+                              nir_def *t_val)
 {
    nir_def *committed_addr =
       brw_nir_rt_mem_hit_addr_from_addr(b, stack_addr, true /* committed */);
@@ -985,10 +1078,12 @@ static inline void
 brw_nir_rt_store_mem_ray(nir_builder *b,
                          const struct brw_nir_rt_mem_ray_defs *defs,
                          enum brw_rt_bvh_level bvh_level,
-                         const struct intel_device_info *devinfo)
+                         const struct intel_device_info *devinfo,
+                         bool sector_layout)
 {
    nir_def *ray_addr =
-      brw_nir_rt_mem_ray_addr(b, brw_nir_rt_stack_addr(b, devinfo), bvh_level);
+      brw_nir_rt_mem_ray_addr(b, brw_nir_rt_stack_addr(b, devinfo, sector_layout),
+                              bvh_level);
 
    assert_def_size(defs->orig, 3, 32);
    assert_def_size(defs->dir, 3, 32);
@@ -1127,11 +1222,11 @@ brw_nir_rt_store_mem_ray(nir_builder *b,
 static inline void
 brw_nir_rt_load_mem_ray_from_addr(nir_builder *b,
                                   struct brw_nir_rt_mem_ray_defs *defs,
-                                  nir_def *ray_base_addr,
+                                  struct brw_nir_rt_stack stack,
                                   enum brw_rt_bvh_level bvh_level,
                                   const struct intel_device_info *devinfo)
 {
-   nir_def *ray_addr = brw_nir_rt_mem_ray_addr(b, ray_base_addr, bvh_level);
+   nir_def *ray_addr = brw_nir_rt_mem_ray_addr(b, stack, bvh_level);
 
    nir_def *data[4] = {
       brw_nir_rt_load(b, nir_iadd_imm(b, ray_addr,  0), 16, 4, 32),
@@ -1198,9 +1293,10 @@ static inline void
 brw_nir_rt_load_mem_ray(nir_builder *b,
                         struct brw_nir_rt_mem_ray_defs *defs,
                         enum brw_rt_bvh_level bvh_level,
-                        const struct intel_device_info *devinfo)
+                        const struct intel_device_info *devinfo,
+                        bool sector_layout)
 {
-   brw_nir_rt_load_mem_ray_from_addr(b, defs, brw_nir_rt_stack_addr(b, devinfo),
+   brw_nir_rt_load_mem_ray_from_addr(b, defs, brw_nir_rt_stack_addr(b, devinfo, sector_layout),
                                      bvh_level, devinfo);
 }
 

@@ -202,6 +202,42 @@
        </isa>
     </family>
 
+   <isa name="NAK">
+     <stat name="Instruction count">
+       Number of instructions used by this shader
+     </stat>
+     <stat name="Max warps per SM">
+       Maximum number of warps per SM based on static information
+     </stat>
+     <stat name="Static cycle count" type="u64">
+       Total cycles used by fixed-latency instructions in this shader
+     </stat>
+     <stat name="Spills to memory">
+       Number of spills from GPRs to memory
+     </stat>
+     <stat name="Fills from memory">
+       Number of fills from memory to GPRs
+     </stat>
+     <stat name="Spills to reg">
+       Number of spills between different register files
+     </stat>
+     <stat name="Fills from reg">
+       Number of fills between different register files
+     </stat>
+     <stat name="Code size">
+       Size of the compiled shader binary, in bytes
+     </stat>
+     <stat name="Number of GPRs">
+       Number of GPRs used by this pipeline
+     </stat>
+     <stat name="SLM size">
+       Size of shader local (scratch) memory, in bytes
+     </stat>
+     <stat name="Shared size">
+       Size of shader shared memory, in bytes
+     </stat>
+   </isa>
+
    <family name="PVR">
       <isa name="Rogue">
          <stat name="Code size">Binary size in bytes</stat>
@@ -214,6 +250,7 @@
          <stat name="Main inst group count">Number of main instruction groups</stat>
          <stat name="Bitwise inst group count">Number of bitwise instruction groups</stat>
          <stat name="Control inst group count">Number of control instruction groups</stat>
+         <stat name="Compile time" display="compile time us">Shader compile time in microseconds</stat>
       </isa>
    </family>
 
@@ -222,5 +259,9 @@
       <stat name="Temps" type="u16">Number of temporary registers used</stat>
       <stat name="Uniforms used" type="u16">Number of uniform registers used</stat>
       <stat name="Code size">Binary size in bytes</stat>
+      <stat name="Loops">Number of not unrolled loops in the shader</stat>
+      <stat name="Spills">Number of spill (scratch store) instructions</stat>
+      <stat name="Fills">Number of fill (scratch load) instructions</stat>
+      <stat name="Max live">Peak number of live 32-bit values before register allocation</stat>
    </isa>
 </shaderdb>

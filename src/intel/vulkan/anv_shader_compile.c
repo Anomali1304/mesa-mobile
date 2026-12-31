@@ -278,6 +278,9 @@ anv_shader_init_uuid(struct anv_physical_device *device)
    const bool fegf = device->drirc.debug.force_exact_glsl_fma;
    _mesa_blake3_update(&ctx, &fegf, sizeof(fegf));
 
+   const bool fnpmm = device->drirc.debug.force_nan_preserve_min_max;
+   _mesa_blake3_update(&ctx, &fnpmm, sizeof(fnpmm));
+
    const bool large_wg_wa =
       device->drirc.debug.large_workgroup_non_coherent_image_workaround;
    _mesa_blake3_update(&ctx, &large_wg_wa, sizeof(large_wg_wa));
@@ -359,6 +362,7 @@ anv_shader_get_spirv_options(struct vk_physical_device *device,
       .workarounds = {
          .lower_terminate_to_discard = pdevice->drirc.debug.lower_terminate_to_discard,
          .force_exact_glsl_fma = pdevice->drirc.debug.force_exact_glsl_fma,
+         .force_nan_preserve_min_max = pdevice->drirc.debug.force_nan_preserve_min_max,
       },
 
       .store_dxbc_dxil_hashes = true,
@@ -1451,7 +1455,7 @@ anv_shader_lower_nir(struct anv_device *device,
    }
 
    if (nir->info.stage == MESA_SHADER_COMPUTE &&
-       (shader_data->info->flags & VK_SHADER_CREATE_UNALIGNED_DISPATCH_BIT_MESA)) {
+       (shader_data->info->internal_flags & VK_SHADER_CREATE_UNALIGNED_DISPATCH_BIT_MESA)) {
       NIR_PASS(_, nir, anv_nir_lower_unaligned_dispatch);
       /* anv_nir_lower_unaligned_dispatch pass uses nir_jump_return that we
        * need to lower it.
@@ -1485,7 +1489,7 @@ anv_shader_lower_nir(struct anv_device *device,
    if (nir->info.stage == MESA_SHADER_COMPUTE &&
        nir->info.cs.has_cooperative_matrix) {
       anv_fixup_subgroup_size(device, shader_data);
-      NIR_PASS(_, nir, brw_nir_lower_cmat, nir->info.api_subgroup_size);
+      NIR_PASS(_, nir, intel_nir_lower_cmat, devinfo);
 
       /* Lowering of nir_instr_type_cmat_call will produce new
        * nir_instr_type_call instructions that need to be inlined.
@@ -1957,6 +1961,9 @@ anv_debug_archiver_init(void *mem_ctx, struct anv_shader_data *shaders_data,
       struct anv_shader_data *shader_data = &shaders_data[s];
       struct vk_shader_compile_info *info = shader_data->info;
 
+      if (info->nir->info.internal && !INTEL_DEBUG(DEBUG_INTERNAL))
+         continue;
+
       char name[BLAKE3_HEX_LEN + 4] = {};
       {
          blake3_hasher ctx;
@@ -2036,6 +2043,7 @@ set_debug_archive_filename(const struct anv_shader_data *shader_data,
       debug_archiver_set_prefix(
          shader_data->archiver,
          _mesa_shader_stage_to_abbrev(shader_data->info->stage));
+      return;
    }
 
    char directory_name[80];
@@ -2070,7 +2078,10 @@ anv_shader_compile_jay(const struct intel_device_info *devinfo, void *mem_ctx,
       .nir = nir,
       .key = (union brw_any_prog_key *)params->key,
       .source_hash = params->source_hash,
+      .simd_override = params->simd_override,
       .push_layout = params->push_layout,
+      .fs.vue_map =
+         nir->info.stage == MESA_SHADER_FRAGMENT ? params->fs.vue_map : NULL,
       .fs.mue_map =
          nir->info.stage == MESA_SHADER_FRAGMENT ? params->fs.mue_map : NULL,
       .archiver = shader_data->archiver,
@@ -2316,6 +2327,15 @@ anv_shader_compile(struct vk_device *vk_device,
                                         shader_data->source_hash);
       }
 
+      /* Checked again in anv_shader_create() when loading from a cache. */
+      shader_data->simd_override =
+         intel_simd_override_for_shader(info->stage, shader_data->source_hash);
+      if (unlikely(shader_data->simd_override != 0)) {
+         fprintf(stderr, "INTEL_SIMD_DEBUG_SRCHASH: applying INTEL_SIMD_DEBUG=%s "
+                 "to shader 0x%016" PRIx64 "\n",
+                 os_get_option("INTEL_SIMD_DEBUG"), shader_data->source_hash);
+      }
+
       for (uint32_t i = 0; i < info->set_layout_count; i++) {
          shader_data->dynamic_descriptors[i] =
             info->set_layouts[i] != NULL ?
@@ -2455,6 +2475,7 @@ anv_shader_compile(struct vk_device *vk_device,
          .collect_register_pressure = true,
          .log_data = device,
          .source_hash = shader_data->source_hash,
+         .simd_override = shader_data->simd_override,
          .archiver = shader_data->archiver,
       };
 

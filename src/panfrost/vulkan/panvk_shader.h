@@ -457,6 +457,9 @@ struct panvk_shader_fau_info {
    /* PATCH v9: results of the fragment pilot, FAU index and 32-bit words. */
    uint32_t pilot_start;
    uint32_t pilot_count;
+   /* PATCH v9: the shader reads textures or images, texel buffers included
+    * (see panvk_batch::overlap_jobs). */
+   uint32_t reads_images;
    struct panvk_ubo_push_word ubo_push[PANVK_MAX_UBO_PUSH_WORDS];
 };
 

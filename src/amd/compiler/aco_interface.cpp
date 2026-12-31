@@ -13,6 +13,7 @@
 
 #include "ac_gpu_info.h"
 #include <vector>
+#include <string>
 
 using namespace aco;
 
@@ -279,8 +280,6 @@ aco_compile_vs_prolog(const struct aco_compiler_options* options,
    ac_shader_config config = {0};
    std::unique_ptr<Program> program{new Program};
    program->collect_statistics = false;
-   program->debug.func = NULL;
-   program->debug.private_data = NULL;
 
    /* create IR */
    select_vs_prolog(program.get(), pinfo, &config, options, info, args);
@@ -323,8 +322,6 @@ aco_compile_trap_handler(const struct aco_compiler_options* options,
    ac_shader_config config = {0};
    std::unique_ptr<Program> program{new Program};
    program->collect_statistics = false;
-   program->debug.func = NULL;
-   program->debug.private_data = NULL;
 
    select_trap_handler_shader(program.get(), &config, options, info, args);
 
@@ -368,7 +365,8 @@ aco_is_gpu_supported(const struct radeon_info* info)
    case GFX11:
    case GFX11_5:
    case GFX11_7:
-   case GFX12: return true;
+   case GFX12:
+   case GFX13: return true;
    default: return false;
    }
 }

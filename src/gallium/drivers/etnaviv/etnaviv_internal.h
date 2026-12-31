@@ -56,8 +56,6 @@
 #define ETNA_RS_WIDTH_MASK (16 - 1)
 /* RS tiled operations must have height%4 = 0 */
 #define ETNA_RS_HEIGHT_MASK (3)
-/* PE render targets must be aligned to 64 bytes */
-#define ETNA_PE_ALIGNMENT (64)
 
 /* These demarcate the margin (fixp16) between the computed sizes and the
   value sent to the chip. These have been set to the numbers used by the
@@ -125,8 +123,6 @@ struct etna_specs {
    unsigned max_rendertarget_size;
    /* available pixel pipes */
    unsigned pixel_pipes;
-   /* number of render targets */
-   unsigned num_rts;
    /* architecture version of NN cores */
    unsigned nn_core_version;
 };

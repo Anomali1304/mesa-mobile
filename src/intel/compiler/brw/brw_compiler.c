@@ -29,6 +29,8 @@ const struct nir_shader_compiler_options brw_scalar_nir_options = {
    .has_pack_32_4x8 = true,
    .has_uclz = true,
    .has_pixel_coord = true,
+   .has_imul_32x16 = true,
+   .has_umul_32x16 = true,
    .float_mul_add16 = nir_float_muladd_support_has_ffma,
    .float_mul_add32 = nir_float_muladd_support_has_ffma,
    .lower_base_vertex = true,
@@ -70,6 +72,7 @@ const struct nir_shader_compiler_options brw_scalar_nir_options = {
    .vectorize_tess_levels = true,
    .vertex_id_zero_based = true,
    .scalarize_ddx = true,
+   .coarse_ddx = true,
    .support_indirect_inputs = BITFIELD_BIT(MESA_SHADER_TESS_CTRL) |
                               BITFIELD_BIT(MESA_SHADER_TESS_EVAL) |
                               BITFIELD_BIT(MESA_SHADER_FRAGMENT),
@@ -194,6 +197,7 @@ brw_compiler_create(void *mem_ctx, const struct intel_device_info *devinfo)
 
    /* jay (>=xe2) shouldn't have this; brw (<=xe1) should */
    nir_options->avoid_ternary_with_two_constants = devinfo->ver < 20;
+   nir_options->lower_extract_word = devinfo->ver >= 20;
 
    nir_options->lower_int64_options = int64_options;
    nir_options->lower_doubles_options = fp64_options;
@@ -291,6 +295,7 @@ brw_get_compiler_config_value(const struct brw_compiler *compiler)
       DEBUG_NO_FILL_OPT,
       DEBUG_NO_JAY,
       DEBUG_SHADER_HASH,
+      DEBUG_CMAT_CONVERT,
    };
    for (uint32_t i = 0; i < ARRAY_SIZE(debug_bits); i++) {
       insert_u64_bit(&config, INTEL_DEBUG(debug_bits[i]));
@@ -362,7 +367,8 @@ brw_write_shader_relocs(const struct brw_isa_info *isa,
                         unsigned num_values)
 {
    for (unsigned i = 0; i < bin->num_relocs; i++) {
-      assert(bin->relocs[i].offset % 8 == 0);
+      assert(bin->relocs[i].offset %
+             (bin->relocs[i].type == INTEL_SHADER_RELOC_TYPE_U32 ? 4 : 8) == 0);
       void *dst = program + bin->relocs[i].offset;
       for (unsigned j = 0; j < num_values; j++) {
          if (bin->relocs[i].id == values[j].id) {

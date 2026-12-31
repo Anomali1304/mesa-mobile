@@ -210,7 +210,7 @@ unsigned si_calculate_needed_lds_size(enum amd_gfx_level gfx_level, struct si_sh
    }
 
    /* Check that the LDS size is within hw limits. */
-   assert(lds_size <= shader->selector->screen->info.compiler_info.lds_size_per_workgroup);
+   assert(lds_size <= ac_get_max_lds_size_per_wg(gfx_level, shader->selector->stage, false));
    return lds_size;
 }
 
@@ -295,7 +295,13 @@ static void si_calculate_max_simd_waves(struct si_shader *shader)
       max_simd_waves = MIN2(max_simd_waves, max_vgprs / num_vgprs);
    }
 
-   unsigned max_lds_per_simd = sscreen->info.compiler_info.lds_size_per_workgroup / sscreen->info.compiler_info.num_simd_per_compute_unit;
+   /* Use MESA_SHADER_COMPUTE because that's the maximum allocatable LDS size for occupancy calculations.
+    * Other shaders can allocate less per workgroup, but multiple workgroups can still allocate
+    * the maximum.
+    */
+   unsigned max_lds_size =
+      ac_get_max_lds_size_per_wg(sscreen->info.gfx_level, MESA_SHADER_COMPUTE, false);
+   unsigned max_lds_per_simd = max_lds_size / sscreen->info.compiler_info.num_simd_per_compute_unit;
    if (lds_per_wave)
       max_simd_waves = MIN2(max_simd_waves, max_lds_per_simd / lds_per_wave);
 
@@ -1170,7 +1176,8 @@ static void si_postprocess_nir(struct si_nir_shader_ctx *ctx)
     * to args and lowering int64.
     */
    if (nir->info.use_aco_amd)
-      progress |= ac_nir_optimize_uniform_atomics(nir);
+      progress |= ac_nir_optimize_uniform_atomics(nir, sel->screen->info.gfx_level,
+                                                  shader->wave_size);
 
    NIR_PASS(progress, nir, nir_opt_uniform_subgroup,
          &(struct nir_lower_subgroups_options){
@@ -1265,7 +1272,8 @@ static void si_postprocess_nir(struct si_nir_shader_ctx *ctx)
    /* This helps LLVM form VMEM clauses and thus get more GPU cache hits.
     * 200 is tuned for Viewperf. It should be done last.
     */
-   NIR_PASS(_, nir, nir_opt_group_loads, nir_group_same_resource_only, 200);
+   if (!nir->info.use_aco_amd)
+      NIR_PASS(_, nir, nir_opt_group_loads, nir_group_same_resource_only, 200);
 }
 
 static void get_input_nir(struct si_shader *shader, struct si_nir_shader_ctx *ctx)

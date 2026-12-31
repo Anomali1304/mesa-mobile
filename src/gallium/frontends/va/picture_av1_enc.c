@@ -71,7 +71,7 @@ static unsigned av1_uvlc(struct vl_vlc *vlc)
    unsigned value;
    unsigned leadingZeros = 0;
 
-   while (1) {
+   while (vl_vlc_bits_left(vlc)) {
       bool done = av1_f(vlc, 1);
       if (done)
          break;
@@ -83,7 +83,7 @@ static unsigned av1_uvlc(struct vl_vlc *vlc)
 
    value = av1_f(vlc, leadingZeros);
 
-   return value + (1 << leadingZeros) - 1;
+   return value + (1u << leadingZeros) - 1;
 }
 
 static unsigned av1_uleb128(struct vl_vlc *vlc)
@@ -222,7 +222,7 @@ VAStatus vlVaHandleVAEncPictureParameterBufferTypeAV1(vlVaDriver *drv, vlVaConte
             break;
       }
       if (j == ARRAY_SIZE(av1->reference_frames)) {
-         surf = handle_table_get(drv->htab, dpb->id);
+         surf = vlVaLookupSurface(drv, dpb->id);
          assert(surf);
          surf->dpb_id = NULL;
          surf->dpb_buffer = NULL;
@@ -232,7 +232,7 @@ VAStatus vlVaHandleVAEncPictureParameterBufferTypeAV1(vlVaDriver *drv, vlVaConte
       }
    }
 
-   surf = handle_table_get(drv->htab, av1->reconstructed_frame);
+   surf = vlVaLookupSurface(drv, av1->reconstructed_frame);
    if (!surf)
       return VA_STATUS_ERROR_INVALID_PARAMETER;
 
@@ -295,7 +295,7 @@ VAStatus vlVaHandleVAEncPictureParameterBufferTypeAV1(vlVaDriver *drv, vlVaConte
          return VA_STATUS_ERROR_INVALID_PARAMETER;
    }
 
-   coded_buf = handle_table_get(drv->htab, av1->coded_buf);
+   coded_buf = vlVaLookupBuffer(drv, av1->coded_buf);
    if (!coded_buf)
       return VA_STATUS_ERROR_INVALID_BUFFER;
 

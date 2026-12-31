@@ -92,7 +92,8 @@ convert_pc_to_bits(struct GENX(PIPE_CONTROL) *pc) {
    return bits;
 }
 
-#define anv_debug_dump_pc(pc, reason) \
+#ifndef NDEBUG
+#define anv_debug_dump_pc(pc, reason)     \
    if (INTEL_DEBUG(DEBUG_PIPE_CONTROL)) { \
       struct log_stream *stream = mesa_log_streami(); \
       mesa_log_stream_printf(stream, "pc : emit PC=( "); \
@@ -100,6 +101,9 @@ convert_pc_to_bits(struct GENX(PIPE_CONTROL) *pc) {
       mesa_log_stream_printf(stream, ") reason: %s\n", reason); \
       mesa_log_stream_destroy(stream); \
    }
+#else
+#define anv_debug_dump_pc(pc, reason)
+#endif
 
 static inline void
 fill_state_base_addr(struct anv_cmd_buffer *cmd_buffer,
@@ -194,7 +198,7 @@ fill_state_base_addr(struct anv_cmd_buffer *cmd_buffer,
       const uint64_t surfaces_addr =
          ROUND_DOWN_TO(
             cmd_buffer->state.descriptor_heap.surfaces_address == 0 ?
-            anv_address_physical(device->workaround_address) :
+            anv_address_physical(device->info, device->workaround_address) :
             cmd_buffer->state.descriptor_heap.surfaces_address,
             4096);
       const uint64_t surfaces_size =
@@ -230,7 +234,7 @@ fill_state_base_addr(struct anv_cmd_buffer *cmd_buffer,
       const uint64_t surfaces_addr =
          ROUND_DOWN_TO(
             cmd_buffer->state.descriptor_buffers.surfaces_buffer == -1 ?
-            anv_address_physical(device->workaround_address) :
+            anv_address_physical(device->info, device->workaround_address) :
             cmd_buffer->state.descriptor_buffers.address[
                cmd_buffer->state.descriptor_buffers.surfaces_buffer],
             4096);
@@ -449,11 +453,15 @@ genX(cmd_buffer_emit_bt_pool_base_address)(struct anv_cmd_buffer *cmd_buffer)
    assert(!cmd_buffer->device->physical->uses_efficient_64bit);
 
 #if GFX_VERx10 >= 125
+   struct anv_device *device = cmd_buffer->device;
    struct anv_address btp = anv_cmd_buffer_surface_base_address(cmd_buffer);
-   if (anv_address_equals(cmd_buffer->state.btp, btp))
+   if (anv_address_equals(cmd_buffer->device->info, cmd_buffer->state.btp, btp))
       return;
 
-   struct anv_device *device = cmd_buffer->device;
+   /* Set the lowest bit to ensure we don't skip programming for 0 offset. */
+   const uint32_t btp_offset =
+      (anv_address_physical(device->info, btp) -
+       device->physical->va.binding_table_pool.addr) | 1;
    const uint32_t mocs = isl_mocs(&device->isl_dev, 0, false);
 
    trace_intel_begin_btp(cmd_buffer->batch.trace);
@@ -470,8 +478,7 @@ genX(cmd_buffer_emit_bt_pool_base_address)(struct anv_cmd_buffer *cmd_buffer)
    mi_builder_set_mocs(&b, isl_mocs(&device->isl_dev, 0, false));
    struct mi_goto_target t = MI_GOTO_TARGET_INIT;
    mi_goto_if(&b,
-              mi_ieq(&b, mi_reg64(ANV_BTP_ADDR_REG),
-                         mi_imm(anv_address_physical(btp))),
+              mi_ieq(&b, mi_reg32(ANV_BTP_ADDR_REG32), mi_imm(btp_offset)),
               &t);
 
    /* We're changing base location of binding tables which affects the state
@@ -503,17 +510,18 @@ genX(cmd_buffer_emit_bt_pool_base_address)(struct anv_cmd_buffer *cmd_buffer)
                                  ANV_PIPE_STATE_CACHE_INVALIDATE_BIT,
                                  "post BINDING_TABLE_POOL_ALLOC invalidate");
 
-   mi_store(&b, mi_reg64(ANV_BTP_ADDR_REG),
-                mi_imm(anv_address_physical(btp)));
+   mi_store(&b, mi_reg32(ANV_BTP_ADDR_REG32), mi_imm(btp_offset));
 
    mi_goto_target(&b, &t);
 
    cmd_buffer->batch.trace = tmp_trace;
    cmd_buffer->state.btp = btp;
 
-   trace_intel_end_btp(cmd_buffer->batch.trace, anv_address_physical(btp));
+   trace_intel_end_btp(cmd_buffer->batch.trace,
+                       anv_address_physical(device->info, btp));
 
 #else /* GFX_VERx10 < 125 */
+   anv_cmd_buffer_ensure_valid_binding_mode(cmd_buffer);
    genX(cmd_buffer_emit_state_base_address)(cmd_buffer);
 #endif
 
@@ -1628,14 +1636,9 @@ genX(invalidate_aux_map)(struct anv_batch *batch,
        *    "Poll Aux Invalidation bit once the invalidation is set
        *     (Register 4208 bit 0)"
        */
-      anv_batch_emit(batch, GENX(MI_SEMAPHORE_WAIT), sem) {
-         sem.CompareOperation = COMPARE_SAD_EQUAL_SDD;
-         sem.WaitMode = PollingMode;
-         sem.RegisterPollMode = true;
-         sem.SemaphoreDataDword = 0x0;
-         sem.SemaphoreAddress =
-            anv_address_from_u64(register_addr);
-      }
+      genX(batch_emit_semaphore_wait)(batch, device, COMPARE_SAD_EQUAL_SDD,
+                                      true, 0x0,
+                                      anv_address_from_u64(device->info, register_addr));
    }
 #else
    assert(!device->info->has_aux_map);
@@ -1998,6 +2001,21 @@ emit_resource_barrier(struct anv_batch *batch,
 
 
 
+/* The PIPE_CONTROL command description says:
+ *
+ *    "Whenever a Binding Table Index (BTI) used by a Render Target Message
+ *     points to a different RENDER_SURFACE_STATE, SW must issue a Render
+ *     Target Cache Flush by enabling this bit. When render target flush is
+ *     set due to new association of BTI, PS Scoreboard Stall bit must be set
+ *     in this packet."
+ *
+ * On Gfx12.5+ the pixel scoreboard stall is PSS Stall Sync.
+ */
+#define ANV_PIPE_RT_BTI_CHANGE_PC_BITS                         \
+   (ANV_PIPE_RENDER_TARGET_CACHE_FLUSH_BIT |                   \
+    (GFX_VERx10 >= 125 ? ANV_PIPE_PSS_STALL_SYNC_BIT :         \
+                         ANV_PIPE_STALL_AT_SCOREBOARD_BIT))
+
 ALWAYS_INLINE static enum anv_pipe_bits
 genX(emit_apply_pipe_flushes)(struct anv_cmd_buffer *cmd_buffer,
                               struct anv_device *device,
@@ -2029,6 +2047,22 @@ genX(emit_apply_pipe_flushes)(struct anv_cmd_buffer *cmd_buffer,
       cmd_buffer->state.rt.trace_rays_active = false;
    }
 
+   /* RESOURCE_BARRIER can't handle ANV_PIPE_RT_BTI_CHANGE (see
+    * can_use_resource_barrier()), but that shouldn't push the rest of the
+    * barrier it got merged with to PIPE_CONTROL. Emit the PIPE_CONTROL
+    * required for a BTI change on its own first, then the rest as a
+    * RESOURCE_BARRIER.
+    */
+   if ((bits & ANV_PIPE_RT_BTI_CHANGE) &&
+       can_use_resource_barrier(device->info, batch->engine_class,
+                                src_stages, dst_stages,
+                                bits & ~ANV_PIPE_RT_BTI_CHANGE,
+                                signal_addr, wait_addr)) {
+      genx_batch_emit_pipe_control(batch, device->info, current_pipeline,
+                                   ANV_PIPE_RT_BTI_CHANGE_PC_BITS);
+      bits &= ~ANV_PIPE_RT_BTI_CHANGE;
+   }
+
    if (can_use_resource_barrier(device->info, batch->engine_class,
                                 src_stages, dst_stages, bits,
                                 signal_addr, wait_addr)) {
@@ -2040,8 +2074,9 @@ genX(emit_apply_pipe_flushes)(struct anv_cmd_buffer *cmd_buffer,
                           VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
                           VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR)) == 0) {
          bits &= ~ANV_PIPE_CONSTANT_CACHE_INVALIDATE_BIT;
-         cmd_buffer->state.deferred_constant_cache_stage =
-            resource_barrier_signal_stage(batch->engine_class, src_stages);
+         cmd_buffer->state.deferred_constant_cache_src_stages |= src_stages;
+         cmd_buffer->state.deferred_constant_cache_flush_bits |=
+            bits & ANV_PIPE_FLUSH_BITS;
          cmd_buffer->state.deferred_constant_cache_inval = true;
       }
 
@@ -2118,8 +2153,7 @@ genX(emit_apply_pipe_flushes)(struct anv_cmd_buffer *cmd_buffer,
 
     if (bits & ANV_PIPE_RT_BTI_CHANGE) {
        bits &= ~ANV_PIPE_RT_BTI_CHANGE;
-       bits |= ANV_PIPE_STALL_AT_SCOREBOARD_BIT |
-               ANV_PIPE_RENDER_TARGET_CACHE_FLUSH_BIT;
+       bits |= ANV_PIPE_RT_BTI_CHANGE_PC_BITS;
     }
 
 
@@ -2235,6 +2269,7 @@ genX(emit_apply_pipe_flushes)(struct anv_cmd_buffer *cmd_buffer,
       bits |= ANV_PIPE_END_OF_PIPE_SYNC_BIT;
       bits &= ~ANV_PIPE_NEEDS_END_OF_PIPE_SYNC_BIT;
 
+#ifndef NDEBUG
       if (INTEL_DEBUG(DEBUG_PIPE_CONTROL) && bits) {
          struct log_stream *stream = mesa_log_streami();
          mesa_log_stream_printf(stream, "acc: add ");
@@ -2242,6 +2277,7 @@ genX(emit_apply_pipe_flushes)(struct anv_cmd_buffer *cmd_buffer,
          mesa_log_stream_printf(stream, "reason: Ensure flushes done before invalidate\n");
          mesa_log_stream_destroy(stream);
       }
+#endif
    }
 
    /* Project: SKL / Argument: LRI Post Sync Operation [23]
@@ -2431,8 +2467,11 @@ genX(cmd_buffer_apply_pipe_flushes)(struct anv_cmd_buffer *cmd_buffer)
                                     ANV_NULL_ADDRESS, ANV_NULL_ADDRESS,
                                     &emitted_bits);
    anv_cmd_buffer_update_pending_query_bits(cmd_buffer, emitted_bits);
-   if (emitted_bits & ANV_PIPE_CS_STALL_BIT)
+   if (emitted_bits & ANV_PIPE_CS_STALL_BIT) {
       cmd_buffer->state.mi_indirect_data_needs_cs_stall = false;
+      cmd_buffer->state.conditional_rendering_needs_cs_stall = false;
+      cmd_buffer->state.xfb_read_needs_cs_stall = false;
+   }
 
 #if INTEL_WA_1508744258_GFX_VER || INTEL_WA_14024015672_GFX_VER
    if (rhwo_opt_change) {
@@ -2451,6 +2490,7 @@ genX(cmd_buffer_apply_pipe_flushes)(struct anv_cmd_buffer *cmd_buffer)
          }
       }
 #endif
+      cmd_buffer->state.rhwo_optimization_set = true;
       cmd_buffer->state.rhwo_optimization_enabled =
          cmd_buffer->state.pending_rhwo_optimization_enabled;
    }
@@ -2461,15 +2501,19 @@ genX(cmd_buffer_apply_pipe_flushes)(struct anv_cmd_buffer *cmd_buffer)
 void
 genX(cmd_buffer_emit_deferred_constant_cache_inval)(struct anv_cmd_buffer *cmd_buffer)
 {
-   anv_batch_emit(&cmd_buffer->batch, GENX(RESOURCE_BARRIER), barrier) {
-      barrier.ResourceBarrierBody.BarrierType = RESOURCE_BARRIER_TYPE_IMMEDIATE;
-      barrier.ResourceBarrierBody.SignalStage = cmd_buffer->state.deferred_constant_cache_stage;
-      barrier.ResourceBarrierBody.WaitStage = RESOURCE_BARRIER_STAGE_TOP;
-      barrier.ResourceBarrierBody.ConstantCache = true;
-
-      anv_dump_rsc_barrier_body(barrier.ResourceBarrierBody,
-                                "deferred constant invalidation");
-   }
+   /* The barrier we split the invalidation from only waits at the pixel
+    * stage, so its flushes can still be in flight when this barrier's
+    * signal stage completes. Flush again here so the constant cache can't
+    * be refilled with data the flushes haven't written back yet.
+    */
+   emit_resource_barrier(&cmd_buffer->batch, cmd_buffer->device->info,
+                         cmd_buffer->state.deferred_constant_cache_src_stages,
+                         VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                         cmd_buffer->state.deferred_constant_cache_flush_bits |
+                         ANV_PIPE_CONSTANT_CACHE_INVALIDATE_BIT,
+                         ANV_NULL_ADDRESS, ANV_NULL_ADDRESS);
+   cmd_buffer->state.deferred_constant_cache_src_stages = 0;
+   cmd_buffer->state.deferred_constant_cache_flush_bits = 0;
 }
 #endif
 
@@ -3357,7 +3401,8 @@ update_descriptor_set_surface_state(struct anv_cmd_buffer *cmd_buffer,
          cmd_buffer->device, surface_state.map,
          format, ISL_SWIZZLE_IDENTITY,
          ISL_SURF_USAGE_CONSTANT_BUFFER_BIT,
-         anv_address_from_u64(bind_state->descriptor_buffers[set_idx].address),
+         anv_address_from_u64(cmd_buffer->device->info,
+                              bind_state->descriptor_buffers[set_idx].address),
          set_size, 1);
 
       bind_state->descriptor_buffers[set_idx].state = surface_state;
@@ -3501,6 +3546,12 @@ genX(flush_binding_mode)(struct anv_cmd_buffer *cmd_buffer,
 
    cmd_buffer->state.current_binding_mode = cmd_buffer->state.pending_binding_mode;
 
+   /* Do the potential push constant data update. For this check the current
+    * binding mode of the bind point.
+    */
+   const bool binding_mode_changed =
+      bind_state->binding_mode != cmd_buffer->state.current_binding_mode;
+
    struct anv_push_constants *push = &bind_state->push_constants;
    bool updated = false;
 #define UPDATE_PUSH(field, value) do {                  \
@@ -3539,41 +3590,43 @@ genX(flush_binding_mode)(struct anv_cmd_buffer *cmd_buffer,
    }
 
    case ANV_SHADER_BINDING_MODE_BUFFER:
-      if (sba_emitted_changed ||
-          (active_stages & cmd_buffer->state.descriptor_buffers.offsets_dirty) != 0) {
-         for (uint32_t i = 0; i < bind_state->max_bound_descriptors; i++) {
-            update_descriptor_set_surface_state(cmd_buffer, bind_state, i);
+      if (!sba_emitted_changed &&
+          !binding_mode_changed &&
+          (active_stages & cmd_buffer->state.descriptor_buffers.offsets_dirty) == 0)
+         break;
 
-            UPDATE_PUSH(push->buffer.sets[i].surfaces_offset,
-                        compute_descriptor_set_surface_offset(cmd_buffer, bind_state, i));
-            UPDATE_PUSH(push->buffer.sets[i].samplers_offset,
-                        compute_descriptor_set_sampler_offset(cmd_buffer, bind_state, i));
-         }
+      for (uint32_t i = 0; i < bind_state->max_bound_descriptors; i++) {
+         update_descriptor_set_surface_state(cmd_buffer, bind_state, i);
+
+         UPDATE_PUSH(push->buffer.sets[i].surfaces_offset,
+                     compute_descriptor_set_surface_offset(cmd_buffer, bind_state, i));
+         UPDATE_PUSH(push->buffer.sets[i].samplers_offset,
+                     compute_descriptor_set_sampler_offset(cmd_buffer, bind_state, i));
+      }
 
 #if GFX_VERx10 < 125
-         struct anv_device *device = cmd_buffer->device;
-         if (cmd_buffer->state.descriptor_buffers.surfaces_buffer != -1) {
-            UPDATE_PUSH(push->buffer.surfaces_base_offset,
-                        ROUND_DOWN_TO(
-                           cmd_buffer->state.descriptor_buffers.address[
-                              cmd_buffer->state.descriptor_buffers.surfaces_buffer],
-                           4096) -
-                        anv_physical_device_get_dynamic_visible_pool_va(device->physical)->addr);
-         }
+      struct anv_device *device = cmd_buffer->device;
+      if (cmd_buffer->state.descriptor_buffers.surfaces_buffer != -1) {
+         UPDATE_PUSH(push->buffer.surfaces_base_offset,
+                     ROUND_DOWN_TO(
+                        cmd_buffer->state.descriptor_buffers.address[
+                           cmd_buffer->state.descriptor_buffers.surfaces_buffer],
+                        4096) -
+                     anv_physical_device_get_dynamic_visible_pool_va(device->physical)->addr);
+      }
 #endif
 
-         if (updated) {
-            cmd_buffer->state.push_constants_dirty |=
-               (cmd_buffer->state.descriptor_buffers.offsets_dirty & active_stages);
-            bind_state->push_constants_state = ANV_STATE_NULL;
-         }
-         cmd_buffer->state.descriptor_buffers.offsets_dirty &= ~active_stages;
+      if (updated) {
+         cmd_buffer->state.push_constants_dirty |= active_stages;
+         bind_state->push_constants_state = ANV_STATE_NULL;
       }
+      cmd_buffer->state.descriptor_buffers.offsets_dirty &= ~active_stages;
       break;
 
    case ANV_SHADER_BINDING_MODE_LEGACY:
    case ANV_SHADER_BINDING_MODE_LEGACY_INDIRECT: {
       if (!sba_emitted_changed &&
+          !binding_mode_changed &&
           cmd_buffer->state.descriptors_dirty == 0 &&
           cmd_buffer->state.push_descriptors_dirty == 0)
          break;
@@ -3585,16 +3638,19 @@ genX(flush_binding_mode)(struct anv_cmd_buffer *cmd_buffer,
             continue;
 
          uint64_t offset =
-            anv_address_physical(set->desc_surface_addr) -
+            anv_address_physical(cmd_buffer->device->info, set->desc_surface_addr) -
             anv_physical_device_get_internal_surface_state_pool_va(cmd_buffer->device->physical)->addr;
          assert((offset & ~ANV_DESCRIPTOR_SET_OFFSET_MASK) == 0);
          assert((dyn_set_offset & ANV_DESCRIPTOR_SET_OFFSET_MASK) == 0);
 
          UPDATE_PUSH(push->legacy.sets[i].surfaces_offset, offset | dyn_set_offset);
          UPDATE_PUSH(push->legacy.sets[i].samplers_offset,
-                     anv_address_physical(set->desc_sampler_addr) -
+                     anv_address_physical(cmd_buffer->device->info, set->desc_sampler_addr) -
                      anv_physical_device_get_dynamic_state_pool_va(cmd_buffer->device->physical)->addr);
-         for (uint32_t j = 0; j < set->layout->vk.dynamic_descriptor_count; j++) {
+         for (uint32_t j = 0;
+              j < set->layout->vk.dynamic_descriptor_count &&
+              (dyn_set_offset + j) < ARRAY_SIZE(push->legacy.dynamic_offsets);
+              j++) {
             UPDATE_PUSH(push->legacy.dynamic_offsets[dyn_set_offset + j],
                         bind_state->dynamic_offsets[i].offsets[j]);
          }
@@ -3602,8 +3658,7 @@ genX(flush_binding_mode)(struct anv_cmd_buffer *cmd_buffer,
       }
 
       if (updated) {
-         cmd_buffer->state.push_constants_dirty |=
-            (cmd_buffer->state.descriptor_buffers.offsets_dirty & active_stages);
+         cmd_buffer->state.push_constants_dirty |= active_stages;
          bind_state->push_constants_state = ANV_STATE_NULL;
       }
       break;
@@ -3612,6 +3667,8 @@ genX(flush_binding_mode)(struct anv_cmd_buffer *cmd_buffer,
    default:
       UNREACHABLE("invalid binding mode");
    }
+
+   bind_state->binding_mode = cmd_buffer->state.current_binding_mode;
 }
 
 void
@@ -4017,6 +4074,19 @@ genX(BeginCommandBuffer)(
    if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)
       cmd_buffer->state.gfx.viewport_set = true;
 
+   /* When we only have legacy descriptor enabled, this is our only mode so
+    * start the command buffer in that mode to avoid any STATE_BASE_ADDRESS
+    * emission.
+    */
+   if (!cmd_buffer->device->vk.enabled_extensions.EXT_descriptor_heap &&
+       !cmd_buffer->device->vk.enabled_extensions.EXT_descriptor_buffer) {
+      cmd_buffer->state.current_binding_mode =
+         cmd_buffer->state.pending_binding_mode =
+         cmd_buffer->device->physical->indirect_descriptors ?
+         ANV_SHADER_BINDING_MODE_LEGACY_INDIRECT :
+         ANV_SHADER_BINDING_MODE_LEGACY;
+   }
+
    trace_intel_begin_cmd_buffer(&cmd_buffer->trace);
 
    if (anv_cmd_buffer_is_video_queue(cmd_buffer) ||
@@ -4041,16 +4111,12 @@ genX(BeginCommandBuffer)(
       genX(cmd_buffer_set_protected_memory)(cmd_buffer, true);
 #endif
 
-   anv_cmd_buffer_ensure_valid_binding_mode(cmd_buffer);
    if (GFX_VERx10 < 350 || !device->physical->uses_efficient_64bit) {
-      if (device->vk.enabled_extensions.EXT_descriptor_buffer) {
+      anv_cmd_buffer_ensure_valid_binding_mode(cmd_buffer);
+      if (cmd_buffer->state.pending_binding_mode !=
+          cmd_buffer->state.current_binding_mode)
          genX(cmd_buffer_emit_state_base_address)(cmd_buffer);
-      } else {
-         cmd_buffer->state.current_binding_mode =
-            cmd_buffer->state.pending_binding_mode =
-            ANV_SHADER_BINDING_MODE_LEGACY;
-         genX(cmd_buffer_emit_bt_pool_base_address)(cmd_buffer);
-      }
+      genX(cmd_buffer_emit_bt_pool_base_address)(cmd_buffer);
    }
 
    /* Invalidate the aux table in every primary command buffer. This ensures
@@ -4112,8 +4178,10 @@ genX(BeginCommandBuffer)(
 
          anv_cmd_graphic_state_update_has_uint_rt(gfx);
 
-         cmd_buffer->state.gfx.dirty |= ANV_CMD_DIRTY_RENDER_AREA |
-                                        ANV_CMD_DIRTY_RENDER_TARGETS;
+         anv_cmd_buffer_dirty_gfx(cmd_buffer,
+                                  ANV_CMD_DIRTY_RENDER_AREA |
+                                  ANV_CMD_DIRTY_RENDER_TARGETS,
+                                  "cmd buffer begin");
       }
 
       const VkRenderingAttachmentLocationInfo *att_loc_info =
@@ -4139,7 +4207,9 @@ genX(BeginCommandBuffer)(
 
       if (pBeginInfo->pInheritanceInfo->occlusionQueryEnable) {
          cmd_buffer->state.gfx.n_occlusion_queries = 1;
-         cmd_buffer->state.gfx.dirty |= ANV_CMD_DIRTY_OCCLUSION_QUERY_ACTIVE;
+         anv_cmd_buffer_dirty_gfx(cmd_buffer,
+                                  ANV_CMD_DIRTY_OCCLUSION_QUERY_ACTIVE,
+                                  "inherited occlusion queries");
       }
 
       const VkCommandBufferInheritanceDescriptorHeapInfoEXT *heap_info =
@@ -4430,6 +4500,17 @@ genX(CmdExecuteCommands)(
                                 "query clear flush prior to secondary buffer");
    }
 
+   /* Indirect/conditional/xfb loading in secondary might need a CS stall here */
+   if (container->state.mi_indirect_data_needs_cs_stall ||
+       container->state.conditional_rendering_needs_cs_stall ||
+       container->state.xfb_read_needs_cs_stall) {
+      anv_add_pending_pipe_bits(container,
+                                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                                ANV_PIPE_CS_STALL_BIT,
+                                "MI commands load indirect data prior to secondary buffer");
+   }
+
    /* Ensure we're in a regular drawing cache mode (assumption for all
     * secondary).
     */
@@ -4559,6 +4640,13 @@ genX(CmdExecuteCommands)(
             secondary->state.gfx.hiz_planes_disabled;
       }
 
+      if (secondary->state.rhwo_optimization_set) {
+         container->state.rhwo_optimization_enabled =
+            container->state.pending_rhwo_optimization_enabled =
+            secondary->state.rhwo_optimization_enabled;
+      }
+
+      container->state.gfx.xfb_bindings_emitted |= secondary->state.gfx.xfb_bindings_emitted;
       container->state.gfx.viewport_set |= secondary->state.gfx.viewport_set;
 
       /* Copy the mode of the secondary if set, at the next draw if things
@@ -4570,7 +4658,9 @@ genX(CmdExecuteCommands)(
             secondary->state.gfx.indirect_data_stride;
       }
 
-      binding_mode = secondary->state.current_binding_mode;
+      /* If it's unknown STATE_BASE_ADDRESS was not emitted, so ignore. */
+      if (secondary->state.current_binding_mode != ANV_SHADER_BINDING_MODE_UNKNOWN)
+         binding_mode = secondary->state.current_binding_mode;
 
       /* Set the current pipeline state to the secondary's state if it did
        * program the PIPELINE_SELECT instruction. */
@@ -4578,6 +4668,12 @@ genX(CmdExecuteCommands)(
          container->state.current_pipeline = secondary->state.current_pipeline;
          container->state.current_pipeline_systolic =
             secondary->state.current_pipeline_systolic;
+      }
+
+      if (secondary->state.current_binding_mode != ANV_SHADER_BINDING_MODE_UNKNOWN) {
+         container->state.current_binding_mode =
+            container->state.pending_binding_mode =
+            secondary->state.current_binding_mode;
       }
 
       /* Update container btp address from secondary cmdbuf. */
@@ -4600,6 +4696,18 @@ genX(CmdExecuteCommands)(
       BITSET_OR(container->state.gfx.dyn_state.emit_dirty,
                 container->state.gfx.dyn_state.emit_dirty,
                 secondary->state.gfx.dyn_state.emitted);
+
+      container->state.gfx.dirty |= secondary->state.gfx.emitted;
+      container->state.gfx.vb_dirty |= secondary->state.gfx.vb_emitted;
+
+      if (secondary->state.compute.cfe_state_emitted) {
+         container->state.compute.scratch_size = secondary->state.compute.scratch_size;
+         container->state.compute.over_dispatch = secondary->state.compute.over_dispatch;
+         container->state.compute.cfe_state_emitted = true;
+      }
+
+      if (secondary->state.compute.shader)
+         container->state.compute.pipeline_dirty = true;
    }
 
    /* The secondary isn't counted in our VF cache tracking so we need to
@@ -4628,6 +4736,15 @@ genX(CmdExecuteCommands)(
    container->state.current_l3_config = NULL;
    container->state.current_hash_scale = 0;
    container->state.gfx.push_constant_stages = 0;
+   /* Force reemission of 3DSTATE_CONSTANT* commands in case a secondary set
+    * any of them.
+    */
+   container->state.push_constants_dirty = ~0;
+   /* Force reemission of 3DSTATE_BINDING_TABLE_POINTERS* commands in case a
+    * secondary set any of them.
+    */
+   container->state.descriptors_pointers_dirty =
+   VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT;
 
    memset(&container->state.gfx.urb_cfg, 0, sizeof(struct intel_urb_config));
 
@@ -4643,23 +4760,20 @@ genX(CmdExecuteCommands)(
        * address.  We need to re-emit state base address for the container after
        * all of the secondaries are done.
        */
-      if (container->device->vk.enabled_extensions.EXT_descriptor_buffer) {
-#if GFX_VERx10 >= 125
-         /* If the last secondary had a different mode, reemit the last pending
-          * mode. Otherwise, we can do a lighter binding table pool update.
-          */
-         if (binding_mode != container->state.current_binding_mode) {
-            container->state.current_binding_mode = binding_mode;
-            genX(cmd_buffer_emit_state_base_address)(container);
-         } else {
-            genX(cmd_buffer_emit_bt_pool_base_address)(container);
-         }
-#else
-         genX(cmd_buffer_emit_state_base_address)(container);
-#endif
-      } else {
-         genX(cmd_buffer_emit_bt_pool_base_address)(container);
+      if (binding_mode != container->state.current_binding_mode)
+         container->state.current_binding_mode = binding_mode;
+      /* If the mode from the last secondary is buffer or heap, also dirty the
+       * buffers. This is especially important for pre-LSC platforms where
+       * changing the buffer while staying in the same mode will trigger a
+       * STATE_BASE_ADDRESS emission.
+       */
+      if (binding_mode == ANV_SHADER_BINDING_MODE_BUFFER ||
+          binding_mode == ANV_SHADER_BINDING_MODE_HEAP) {
+         container->state.descriptor_buffers.dirty =
+            container->state.descriptor_heap.dirty = true;
       }
+
+      genX(cmd_buffer_emit_bt_pool_base_address)(container);
    }
 
    /* Copy of utrace timestamp buffers from secondary into container */
@@ -4769,25 +4883,23 @@ anv_pipe_flush_bits_for_access_flags(struct anv_cmd_buffer *cmd_buffer,
           * we are forced to flush those as well.
           */
          pipe_bits |= ANV_PIPE_BARRIER_FLUSH_BITS;
-         pipe_bits |= ANV_PIPE_INVALIDATE_BITS;
+         pipe_bits |= ANV_PIPE_BARRIER_INVALIDATE_BITS;
          break;
       case VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT:
       case VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT:
-         /* We're transitioning a buffer written either from VS stage or from
-          * the command streamer (see CmdEndTransformFeedbackEXT), we just
-          * need to stall the CS.
-          *
-          * Streamout writes apparently bypassing L3, in order to make them
+         /* Streamout writes apparently bypassing L3, in order to make them
           * visible to the destination, we need to invalidate the other
           * caches.
           */
-         pipe_bits |= ANV_PIPE_CS_STALL_BIT | ANV_PIPE_INVALIDATE_BITS;
+         pipe_bits |= ANV_PIPE_BARRIER_INVALIDATE_BITS;
          break;
       case VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT:
-         /* Preprocess writes are all going through the data cache */
-         pipe_bits |= ANV_PIPE_UNTYPED_DATAPORT_CACHE_FLUSH_BIT;
-         pipe_bits |= ANV_PIPE_HDC_PIPELINE_FLUSH_BIT;
-         pipe_bits |= ANV_PIPE_DATA_CACHE_FLUSH_BIT;
+         if (cmd_buffer->device->vk.enabled_features.deviceGeneratedCommands) {
+            /* Preprocess writes are all going through the data cache */
+            pipe_bits |= ANV_PIPE_UNTYPED_DATAPORT_CACHE_FLUSH_BIT;
+            pipe_bits |= ANV_PIPE_HDC_PIPELINE_FLUSH_BIT;
+            pipe_bits |= ANV_PIPE_DATA_CACHE_FLUSH_BIT;
+         }
          break;
       default:
          break; /* Nothing to do */
@@ -4808,22 +4920,6 @@ anv_pipe_invalidate_bits_for_access_flags(struct anv_cmd_buffer *cmd_buffer,
    u_foreach_bit64(b, flags) {
       switch ((VkAccessFlags2)BITFIELD64_BIT(b)) {
       case VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT:
-#if GFX_VER < 20
-         /* Indirect draw commands take a buffer as input that we're going to
-          * read from the command streamer to load some of the HW registers
-          * (see genX_cmd_buffer.c:load_indirect_parameters). This requires a
-          * command streamer stall so that all the cache flushes have
-          * completed before the command streamer loads from memory.
-          *
-          * On Xe2+ we have indirect instructions :
-          *    - EXECUTE_INDIRECT_DRAW
-          *    - EXECUTE_INDIRECT_DISPATCH
-          *
-          * Using those means we don't have to stall for the data to be
-          * available for the MI commands.
-          */
-         pipe_bits |= ANV_PIPE_CS_STALL_BIT;
-#endif
 #if GFX_VER == 9
          /* Indirect draw commands on Gfx9 also set gl_BaseVertex &
           * gl_BaseIndex through a vertex buffer, so invalidate that cache.
@@ -4888,7 +4984,7 @@ anv_pipe_invalidate_bits_for_access_flags(struct anv_cmd_buffer *cmd_buffer,
          /* Transitioning a buffer for generic read, invalidate all the
           * caches.
           */
-         pipe_bits |= ANV_PIPE_INVALIDATE_BITS;
+         pipe_bits |= ANV_PIPE_BARRIER_INVALIDATE_BITS;
          break;
       case VK_ACCESS_2_MEMORY_WRITE_BIT:
          /* Generic write, make sure all previously written things land in
@@ -4898,13 +4994,6 @@ anv_pipe_invalidate_bits_for_access_flags(struct anv_cmd_buffer *cmd_buffer,
          break;
       case VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT:
       case VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT:
-         /* Transitioning a buffer for conditional rendering or transform
-          * feedback. We'll load the content of this buffer into HW registers
-          * using the command streamer, so we need to stall the command
-          * streamer , so we need to stall the command streamer to make sure
-          * any in-flight flush operations have completed.
-          */
-         pipe_bits |= ANV_PIPE_CS_STALL_BIT;
          /* Prior to Gfx20, CS is not L3 coherent, so make the data available
           * for it by flushing L3.
           */
@@ -4952,19 +5041,25 @@ anv_pipe_invalidate_bits_for_access_flags(struct anv_cmd_buffer *cmd_buffer,
          break;
       case VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT:
       case VK_ACCESS_2_RESOURCE_HEAP_READ_BIT_EXT:
-         /* Invalidate the state cache (when HW reads RENDER_SURFACE_STATE &
-          * SAMPLER_STATE) and the constant cache (when shaders read the
-          * descriptor buffers)
-          */
-         pipe_bits |= ANV_PIPE_STATE_CACHE_INVALIDATE_BIT |
-                      ANV_PIPE_CONSTANT_CACHE_INVALIDATE_BIT;
+         if (cmd_buffer->device->vk.enabled_features.descriptorBuffer ||
+             cmd_buffer->device->vk.enabled_features.descriptorHeap) {
+            /* Invalidate the state cache (when HW reads RENDER_SURFACE_STATE
+             * & SAMPLER_STATE) and the constant cache (when shaders read the
+             * descriptor buffers)
+             */
+            pipe_bits |= ANV_PIPE_STATE_CACHE_INVALIDATE_BIT |
+                         ANV_PIPE_CONSTANT_CACHE_INVALIDATE_BIT;
+         }
          break;
       case VK_ACCESS_2_SAMPLER_HEAP_READ_BIT_EXT:
-         pipe_bits |= ANV_PIPE_STATE_CACHE_INVALIDATE_BIT;
+         if (cmd_buffer->device->vk.enabled_features.descriptorHeap)
+            pipe_bits |= ANV_PIPE_STATE_CACHE_INVALIDATE_BIT;
          break;
       case VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT:
-         /* Preprocess can generate push constant data */
-         pipe_bits |= ANV_PIPE_CONSTANT_CACHE_INVALIDATE_BIT;
+         if (cmd_buffer->device->vk.enabled_features.deviceGeneratedCommands) {
+            /* Preprocess can generate push constant data */
+            pipe_bits |= ANV_PIPE_CONSTANT_CACHE_INVALIDATE_BIT;
+         }
          break;
       default:
          break; /* Nothing to do */
@@ -5355,6 +5450,8 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
     */
    VkAccessFlags2 src_flags = 0;
    VkAccessFlags2 dst_flags = 0;
+   VkAccessFlags2 expanded_src_flags = 0;
+   VkAccessFlags2 expanded_dst_flags = 0;
 
    VkAccessFlags3KHR src_flags3 = 0;
    VkAccessFlags3KHR dst_flags3 = 0;
@@ -5382,8 +5479,18 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
             dst_flags3 |= barrier3->dstAccessMask3;
          }
 
+         VkAccessFlags2 expanded_src_access =
+            vk_expand_src_access_flags2(mem_barrier->srcStageMask,
+                                        mem_barrier->srcAccessMask);
+         VkAccessFlags2 expanded_dst_access =
+            vk_expand_dst_access_flags2(mem_barrier->dstStageMask,
+                                        mem_barrier->dstAccessMask);
+
          src_flags |= mem_barrier->srcAccessMask;
          dst_flags |= mem_barrier->dstAccessMask;
+
+         expanded_src_flags |= expanded_src_access;
+         expanded_dst_flags |= expanded_dst_access;
 
          src_stages |= mem_barrier->srcStageMask;
          dst_stages |= mem_barrier->dstStageMask;
@@ -5392,7 +5499,7 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
           * command (including queries).
           */
          if (stage_is_shader(mem_barrier->srcStageMask) &&
-             mask_is_shader_write(mem_barrier->srcAccessMask,
+             mask_is_shader_write(expanded_src_access,
                                   barrier3 ? barrier3->srcAccessMask3 : 0) &&
              stage_is_transfer(mem_barrier->dstStageMask)) {
             cmd_buffer->state.queries.buffer_write_bits |=
@@ -5400,7 +5507,7 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
          }
 
          if (stage_is_transfer(mem_barrier->srcStageMask) &&
-             mask_is_transfer_write(mem_barrier->srcAccessMask) &&
+             mask_is_transfer_write(expanded_src_access) &&
              cmd_buffer_has_pending_copy_query(cmd_buffer))
             flush_query_copies = true;
 
@@ -5408,7 +5515,7 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
          /* There's no way of knowing if this memory barrier is related to
           * sparse buffers! This is pretty horrible.
           */
-         if (mask_is_write(src_flags,
+         if (mask_is_write(expanded_src_access,
                            barrier3 ? barrier3->srcAccessMask3 : 0) &&
              p_atomic_read(&device->num_sparse_resources) > 0)
             apply_sparse_flushes = true;
@@ -5427,8 +5534,18 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
             dst_flags3 |= barrier3->dstAccessMask3;
          }
 
+         VkAccessFlags2 expanded_src_access =
+            vk_expand_src_access_flags2(buf_barrier->srcStageMask,
+                                        buf_barrier->srcAccessMask);
+         VkAccessFlags2 expanded_dst_access =
+            vk_expand_dst_access_flags2(buf_barrier->dstStageMask,
+                                        buf_barrier->dstAccessMask);
+
          src_flags |= buf_barrier->srcAccessMask;
          dst_flags |= buf_barrier->dstAccessMask;
+
+         expanded_src_flags |= expanded_src_access;
+         expanded_dst_flags |= expanded_dst_access;
 
          src_stages |= buf_barrier->srcStageMask;
          dst_stages |= buf_barrier->dstStageMask;
@@ -5437,7 +5554,7 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
           * command (including queries).
           */
          if (stage_is_shader(buf_barrier->srcStageMask) &&
-             mask_is_shader_write(buf_barrier->srcAccessMask,
+             mask_is_shader_write(expanded_src_access,
                                   barrier3 ? barrier3->srcAccessMask3 : 0) &&
              stage_is_transfer(buf_barrier->dstStageMask)) {
             cmd_buffer->state.queries.buffer_write_bits |=
@@ -5445,7 +5562,7 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
          }
 
          if (stage_is_transfer(buf_barrier->srcStageMask) &&
-             mask_is_transfer_write(buf_barrier->srcAccessMask) &&
+             mask_is_transfer_write(expanded_src_access) &&
              cmd_buffer_has_pending_copy_query(cmd_buffer))
             flush_query_copies = true;
 
@@ -5453,7 +5570,7 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
          ANV_FROM_HANDLE(anv_buffer, buffer, buf_barrier->buffer);
 
          if (anv_buffer_is_sparse(buffer) &&
-             mask_is_write(src_flags, barrier3 ? barrier3->srcAccessMask3 : 0))
+             mask_is_write(expanded_src_access, barrier3 ? barrier3->srcAccessMask3 : 0))
             apply_sparse_flushes = true;
 #endif
       }
@@ -5470,8 +5587,18 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
             dst_flags3 |= barrier3->dstAccessMask3;
          }
 
+         VkAccessFlags2 expanded_src_access =
+            vk_expand_src_access_flags2(img_barrier->srcStageMask,
+                                        img_barrier->srcAccessMask);
+         VkAccessFlags2 expanded_dst_access =
+            vk_expand_dst_access_flags2(img_barrier->dstStageMask,
+                                        img_barrier->dstAccessMask);
+
          src_flags |= img_barrier->srcAccessMask;
          dst_flags |= img_barrier->dstAccessMask;
+
+         expanded_src_flags |= expanded_src_access;
+         expanded_dst_flags |= expanded_dst_access;
 
          src_stages |= img_barrier->srcStageMask;
          dst_stages |= img_barrier->dstStageMask;
@@ -5619,8 +5746,18 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
             dst_flags3 |= barrier3->dstAccessMask3;
          }
 
+         VkAccessFlags2 expanded_src_access =
+            vk_expand_src_access_flags2(mem_barrier->srcStageMask,
+                                        mem_barrier->srcAccessMask);
+         VkAccessFlags2 expanded_dst_access =
+            vk_expand_dst_access_flags2(mem_barrier->dstStageMask,
+                                        mem_barrier->dstAccessMask);
+
          src_flags |= mem_barrier->srcAccessMask;
          dst_flags |= mem_barrier->dstAccessMask;
+
+         expanded_src_flags |= expanded_src_access;
+         expanded_dst_flags |= expanded_dst_access;
 
          src_stages |= mem_barrier->srcStageMask;
          dst_stages |= mem_barrier->dstStageMask;
@@ -5629,7 +5766,7 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
           * command (including queries).
           */
          if (stage_is_shader(mem_barrier->srcStageMask) &&
-             mask_is_shader_write(mem_barrier->srcAccessMask,
+             mask_is_shader_write(expanded_src_access,
                                   barrier3 ? barrier3->srcAccessMask3 : 0) &&
              stage_is_transfer(mem_barrier->dstStageMask)) {
             cmd_buffer->state.queries.buffer_write_bits |=
@@ -5637,7 +5774,7 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
          }
 
          if (stage_is_transfer(mem_barrier->srcStageMask) &&
-             mask_is_transfer_write(mem_barrier->srcAccessMask) &&
+             mask_is_transfer_write(expanded_src_access) &&
              cmd_buffer_has_pending_copy_query(cmd_buffer))
             flush_query_copies = true;
 
@@ -5645,7 +5782,7 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
          /* There's no way of knowing if this memory barrier is related to
           * sparse buffers! This is pretty horrible.
           */
-         if (mask_is_write(src_flags,
+         if (mask_is_write(expanded_src_flags,
                            barrier3 ? barrier3->srcAccessMask3 : 0) &&
              p_atomic_read(&device->num_sparse_resources) > 0)
             apply_sparse_flushes = true;
@@ -5656,9 +5793,21 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
    src_stages = vk_expand_src_stage_flags2(src_stages);
    dst_stages = vk_expand_dst_stage_flags2(dst_stages);
 
+   /* Ignore implicit DGC flags if requested (avoid L3 flush for CS command
+    * reads)
+    */
+   if (cmd_buffer->device->physical->drirc.perf.ignore_implicit_dgc_access_mask) {
+      if (!(src_flags & VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT) &&
+          (expanded_src_flags & VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT))
+         expanded_src_flags &= ~VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT;
+      if (!(dst_flags & VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT) &&
+          (expanded_dst_flags & VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT))
+         expanded_dst_flags &= ~VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT;
+   }
+
    enum anv_pipe_bits bits =
-      anv_pipe_flush_bits_for_access_flags(cmd_buffer, src_flags, src_flags3) |
-      anv_pipe_invalidate_bits_for_access_flags(cmd_buffer, dst_flags, dst_flags3);
+      anv_pipe_flush_bits_for_access_flags(cmd_buffer, expanded_src_flags, src_flags3) |
+      anv_pipe_invalidate_bits_for_access_flags(cmd_buffer, expanded_dst_flags, dst_flags3);
 
    /* Copies from query pools are executed with a shader writing through the
     * dataport.
@@ -5697,12 +5846,16 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
                ANV_PIPE_HDC_PIPELINE_FLUSH_BIT : ANV_PIPE_DATA_CACHE_FLUSH_BIT);
    }
 
-   if (dst_flags & VK_ACCESS_INDIRECT_COMMAND_READ_BIT) {
+   if (expanded_dst_flags & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT) {
       genX(cmd_buffer_flush_generated_draws)(cmd_buffer);
 #if GFX_VER >= 20
       cmd_buffer->state.mi_indirect_data_needs_cs_stall = true;
 #endif
    }
+   if (dst_flags & VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT)
+      cmd_buffer->state.conditional_rendering_needs_cs_stall = true;
+   if (dst_flags & VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT)
+      cmd_buffer->state.xfb_read_needs_cs_stall = true;
 
    *out_src_stages = src_stages;
    *out_dst_stages = dst_stages;
@@ -5782,13 +5935,8 @@ genX(batch_emit_breakpoint)(struct anv_batch *batch,
          struct anv_address wait_addr =
             anv_state_pool_state_address(anv_device_get_dynamic_state_pool(device),
                                          device->breakpoint);
-
-         anv_batch_emit(batch, GENX(MI_SEMAPHORE_WAIT), sem) {
-            sem.WaitMode            = PollingMode;
-            sem.CompareOperation    = COMPARE_SAD_EQUAL_SDD;
-            sem.SemaphoreDataDword  = 0x1;
-            sem.SemaphoreAddress    = wait_addr;
-         }
+         genX(batch_emit_semaphore_wait)(batch, device, COMPARE_SAD_EQUAL_SDD,
+                                         false, 0x1, wait_addr);
       }
    }
 }
@@ -6081,7 +6229,7 @@ void
 genX(cmd_buffer_set_binding_for_gfx8_vb_flush)(struct anv_cmd_buffer *cmd_buffer,
                                                int vb_index,
                                                struct anv_address vb_address,
-                                               uint32_t vb_size)
+                                               uint64_t vb_size)
 {
    if (GFX_VER > 9)
       return;
@@ -6098,7 +6246,8 @@ genX(cmd_buffer_set_binding_for_gfx8_vb_flush)(struct anv_cmd_buffer *cmd_buffer
       dirty = &cmd_buffer->state.gfx.vb_dirty_ranges[vb_index];
    }
 
-   if (anv_gfx8_9_vb_cache_range_needs_workaround(bound, dirty,
+   if (anv_gfx8_9_vb_cache_range_needs_workaround(cmd_buffer->device->info,
+                                                  bound, dirty,
                                                   vb_address,
                                                   vb_size)) {
       anv_add_pending_pipe_bits(cmd_buffer,
@@ -6297,7 +6446,7 @@ genX(cmd_buffer_emit_depth_stencil)(struct anv_cmd_buffer *cmd_buffer,
       anv_cmd_buffer_add_reloc_bo(cmd_buffer, depth_address.bo);
 
       info.depth_surf = &depth_surface->isl;
-      info.depth_address = anv_address_physical(depth_address);
+      info.depth_address = anv_address_physical(device->info, depth_address);
       info.depth_clear_value = anv_image_hiz_clear_value(image).f32[0];
 
       isl_surf_usage_flags_t isl_usage = ISL_SURF_USAGE_DEPTH_BIT;
@@ -6316,7 +6465,7 @@ genX(cmd_buffer_emit_depth_stencil)(struct anv_cmd_buffer *cmd_buffer,
          anv_cmd_buffer_add_reloc_bo(cmd_buffer, hiz_address.bo);
 
          info.hiz_surf = &hiz_surface->isl;
-         info.hiz_address = anv_address_physical(hiz_address);
+         info.hiz_address = anv_address_physical(device->info, hiz_address);
       }
    }
 
@@ -6336,7 +6485,7 @@ genX(cmd_buffer_emit_depth_stencil)(struct anv_cmd_buffer *cmd_buffer,
       info.stencil_surf = &stencil_surface->isl;
 
       info.stencil_aux_usage = image->planes[stencil_plane].aux_usage;
-      info.stencil_address = anv_address_physical(stencil_address);
+      info.stencil_address = anv_address_physical(device->info, stencil_address);
 
       isl_surf_usage_flags_t isl_usage = ISL_SURF_USAGE_STENCIL_BIT;
       if (anv_image_is_protected(image))
@@ -6408,7 +6557,7 @@ cmd_buffer_emit_cps_control_buffer(struct anv_cmd_buffer *cmd_buffer,
       info.view = &fsr_iview->planes[0].isl;
       info.surf = &fsr_iview->image->planes[0].primary_surface.isl;
       info.aux_usage = fsr_iview->image->planes[0].aux_usage;
-      info.address = anv_address_physical(addr);
+      info.address = anv_address_physical(device->info, addr);
       info.mocs =
          anv_mocs(device, fsr_iview->image->bindings[0].address.bo,
                   ISL_SURF_USAGE_CPB_BIT);
@@ -6476,7 +6625,7 @@ void genX(CmdBeginRendering)(
        gfx->render_area.extent.width != pRenderingInfo->renderArea.extent.width ||
        gfx->render_area.extent.height != pRenderingInfo->renderArea.extent.height) {
       gfx->render_area = pRenderingInfo->renderArea;
-      gfx->dirty |= ANV_CMD_DIRTY_RENDER_AREA;
+      anv_cmd_buffer_dirty_gfx(cmd_buffer, ANV_CMD_DIRTY_RENDER_AREA, "begin render");
    }
 
    const bool is_multiview = gfx->view_mask != 0;
@@ -6952,18 +7101,38 @@ void genX(CmdBeginRendering)(
 
    /****** We can now start emitting code to begin the render pass ******/
 
-   gfx->dirty |= ANV_CMD_DIRTY_RENDER_TARGETS;
+   anv_cmd_buffer_dirty_gfx(cmd_buffer, ANV_CMD_DIRTY_RENDER_TARGETS, "begin render");
 
-   /* It is possible to start a render pass with an old pipeline.  Because the
-    * render pass and subpass index are both baked into the pipeline, this is
-    * highly unlikely.  In order to do so, it requires that you have a render
-    * pass with a single subpass and that you use that render pass twice
-    * back-to-back and use the same pipeline at the start of the second render
-    * pass as at the end of the first.  In order to avoid unpredictable issues
-    * with this edge case, we just dirty the pipeline at the start of every
-    * subpass.
+   /* The Vulkan spec says about vkCmdSetRenderingAttachmentLocations() that :
+    *
+    *   "Until this command is called, mappings in the command buffer state
+    *    are treated as each color attachment specified in vkCmdBeginRendering
+    *    having a location equal to its index in
+    *    VkRenderingInfo::pColorAttachments. This state is reset whenever
+    *    vkCmdBeginRendering is called."
+    *
+    * Similarly for vkCmdSetRenderingInputAttachmentIndicesKHR() :
+    *
+    *   "Until this command is called, mappings in the command buffer state
+    *    are treated as each color attachment specified in vkCmdBeginRendering
+    *    mapping to subpass inputs with a InputAttachmentIndex equal to its
+    *    index in VkRenderingInfo::pColorAttachments, and depth/stencil
+    *    attachments mapping to input attachments without these decorations.
+    *    This state is reset whenever vkCmdBeginRendering is called."
+    *
+    * Reset both here.
     */
-   gfx->dirty |= ANV_CMD_DIRTY_ALL_SHADERS(cmd_buffer->device);
+   vk_cmd_set_rendering_attachment_locations(
+      &cmd_buffer->vk, &(VkRenderingAttachmentLocationInfoKHR) {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR,
+         .colorAttachmentCount = MAX_RTS,
+      });
+   vk_common_CmdSetRenderingInputAttachmentIndicesKHR(
+      commandBuffer,
+      &(VkRenderingInputAttachmentIndexInfoKHR) {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR,
+         .colorAttachmentCount = pRenderingInfo->colorAttachmentCount,
+      });
 
    memset(gfx->color_output_mapping, ANV_COLOR_OUTPUT_UNKNOWN,
           sizeof(gfx->color_output_mapping));
@@ -6983,8 +7152,7 @@ void genX(CmdBeginRendering)(
       * in the case that there are no RTs (depth-only rendering), though.
       */
       anv_add_pending_pipe_bits(cmd_buffer,
-                                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                0 /* src_stages */, 0 /* dst_stages */,
                                 ANV_PIPE_RT_BTI_CHANGE,
                                 "change RT");
    }
@@ -7215,12 +7383,21 @@ void genX(CmdBeginConditionalRendering2EXT)(
    ANV_FROM_HANDLE(anv_cmd_buffer, cmd_buffer, commandBuffer);
    struct anv_cmd_state *cmd_state = &cmd_buffer->state;
    struct anv_address value_address =
-      anv_address_from_u64(pConditionalRenderingBegin->addressRange.address);
+      anv_address_from_u64(cmd_buffer->device->info,
+                           pConditionalRenderingBegin->addressRange.address);
 
    const bool isInverted = pConditionalRenderingBegin->flags &
                            VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT;
 
    cmd_state->conditional_render_enabled = true;
+
+   if (cmd_buffer->state.conditional_rendering_needs_cs_stall) {
+      anv_add_pending_pipe_bits(cmd_buffer,
+                                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                                ANV_PIPE_CS_STALL_BIT,
+                                "MI commands load conditional rendering data");
+   }
 
    genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
 
@@ -7435,12 +7612,9 @@ void genX(CmdWaitEvents2)(
       }
 #endif
 
-      anv_batch_emit(&cmd_buffer->batch, GENX(MI_SEMAPHORE_WAIT), sem) {
-         sem.WaitMode            = PollingMode;
-         sem.CompareOperation    = COMPARE_SAD_NOT_EQUAL_SDD;
-         sem.SemaphoreDataDword  = 0;
-         sem.SemaphoreAddress    = wait_addr;
-      }
+      genX(batch_emit_semaphore_wait)(&cmd_buffer->batch, cmd_buffer->device,
+                                      COMPARE_SAD_NOT_EQUAL_SDD, false, 0,
+                                      wait_addr);
 
       final_src_stages |= src_stages;
       final_dst_stages |= dst_stages;
@@ -7720,8 +7894,8 @@ void genX(batch_emit_secondary_call)(struct anv_batch *batch,
     * the primary's current batch address (immediately after the jump).
     */
    mi_relocate_store_imm(reloc,
-                         anv_address_physical(
-                            anv_batch_current_address(batch)));
+                         anv_address_physical(batch->devinfo,
+                                              anv_batch_current_address(batch)));
 }
 
 void *
@@ -7764,13 +7938,13 @@ genX(cmd_buffer_begin_companion_rcs_syncpoint)(
 #if GFX_VERx10 >= 125
    const struct intel_device_info *info = cmd_buffer->device->info;
    struct anv_state syncpoint =
-      anv_cmd_buffer_alloc_temporary_state(cmd_buffer, 2 * sizeof(uint32_t), 4);
+      anv_cmd_buffer_alloc_temporary_state(cmd_buffer, 2 * sizeof(uint64_t), 8);
    struct anv_address xcs_wait_addr =
       anv_cmd_buffer_temporary_state_address(cmd_buffer, syncpoint);
-   struct anv_address rcs_wait_addr = anv_address_add(xcs_wait_addr, 4);
+   struct anv_address rcs_wait_addr = anv_address_add(xcs_wait_addr, 8);
 
    /* Reset the sync point */
-   memset(syncpoint.map, 0, 2 * sizeof(uint32_t));
+   memset(syncpoint.map, 0, 2 * sizeof(uint64_t));
 
    struct mi_builder b;
 
@@ -7803,17 +7977,15 @@ genX(cmd_buffer_begin_companion_rcs_syncpoint)(
 
    {
       mi_builder_init(&b, info, &cmd_buffer->batch);
-      mi_store(&b, mi_mem32(rcs_wait_addr), mi_imm(0x1));
-      anv_batch_emit(&cmd_buffer->batch, GENX(MI_SEMAPHORE_WAIT), sem) {
-         sem.WaitMode            = PollingMode;
-         sem.CompareOperation    = COMPARE_SAD_EQUAL_SDD;
-         sem.SemaphoreDataDword  = 0x1;
-         sem.SemaphoreAddress    = xcs_wait_addr;
-      }
+      mi_store(&b, mi_mem64(rcs_wait_addr), mi_imm(0x1));
+      genX(batch_emit_semaphore_wait)(&cmd_buffer->batch, cmd_buffer->device,
+                                      COMPARE_SAD_EQUAL_SDD, false, 0x1,
+                                      xcs_wait_addr);
+
       /* Make sure to reset the semaphore in case the command buffer is run
        * multiple times.
        */
-      mi_store(&b, mi_mem32(xcs_wait_addr), mi_imm(0x0));
+      mi_store(&b, mi_mem64(xcs_wait_addr), mi_imm(0x0));
    }
 
    /* On RCS:
@@ -7822,18 +7994,14 @@ genX(cmd_buffer_begin_companion_rcs_syncpoint)(
     */
    {
       mi_builder_init(&b, info, &cmd_buffer->companion_rcs_cmd_buffer->batch);
-      anv_batch_emit(&cmd_buffer->companion_rcs_cmd_buffer->batch,
-                     GENX(MI_SEMAPHORE_WAIT),
-                     sem) {
-         sem.WaitMode            = PollingMode;
-         sem.CompareOperation    = COMPARE_SAD_EQUAL_SDD;
-         sem.SemaphoreDataDword  = 0x1;
-         sem.SemaphoreAddress    = rcs_wait_addr;
-      }
+      genX(batch_emit_semaphore_wait)(
+         &cmd_buffer->companion_rcs_cmd_buffer->batch, cmd_buffer->device,
+         COMPARE_SAD_EQUAL_SDD, false, 0x1, rcs_wait_addr);
+
       /* Make sure to reset the semaphore in case the command buffer is run
        * multiple times.
        */
-      mi_store(&b, mi_mem32(rcs_wait_addr), mi_imm(0x0));
+      mi_store(&b, mi_mem64(rcs_wait_addr), mi_imm(0x0));
    }
 
    return syncpoint;
@@ -7867,7 +8035,7 @@ genX(cmd_buffer_end_companion_rcs_syncpoint)(struct anv_cmd_buffer *cmd_buffer,
 
    mi_builder_init(&b, cmd_buffer->device->info,
                    &cmd_buffer->companion_rcs_cmd_buffer->batch);
-   mi_store(&b, mi_mem32(xcs_wait_addr), mi_imm(0x1));
+   mi_store(&b, mi_mem64(xcs_wait_addr), mi_imm(0x1));
 #else
    UNREACHABLE("Not implemented");
 #endif
@@ -7921,7 +8089,7 @@ genX(write_trtt_entries)(struct anv_async_submit *submit,
       dw = anv_batch_emitn(batch, total_len, GENX(MI_STORE_DATA_IMM),
          .ForceWriteCompletionCheck = is_last_write,
          .StoreQword = true,
-         .Address = anv_address_from_u64(l3l2_binds[i].pte_addr),
+         .Address = anv_address_from_u64(batch->devinfo, l3l2_binds[i].pte_addr),
       );
       dw += 3;
       for (uint32_t j = 0; j < extra_writes + 1; j++) {
@@ -7956,7 +8124,7 @@ genX(write_trtt_entries)(struct anv_async_submit *submit,
       uint32_t *dw;
       dw = anv_batch_emitn(batch, total_len, GENX(MI_STORE_DATA_IMM),
          .ForceWriteCompletionCheck = is_last_write,
-         .Address = anv_address_from_u64(l1_binds[i].pte_addr),
+         .Address = anv_address_from_u64(batch->devinfo, l1_binds[i].pte_addr),
       );
       dw += 3;
       for (uint32_t j = 0; j < extra_writes + 1; j++) {
@@ -8023,8 +8191,39 @@ void genX(CmdWriteMarkerToMemoryAMD)(
     * 32-bit value.  MI_STORE_DATA_IMM is the only good way to do that,
     * and unfortunately it requires stalling.
     */
-   mi_store(&b, mi_mem32(anv_address_from_u64(pInfo->dstRange.address)),
+   mi_store(&b, mi_mem32(anv_address_from_u64(cmd_buffer->device->info,
+                                              pInfo->dstRange.address)),
                 mi_imm(pInfo->marker));
 
    trace_intel_end_write_buffer_marker(&cmd_buffer->trace);
+}
+
+void
+genX(batch_emit_semaphore_wait)(struct anv_batch *batch,
+                                struct anv_device *device,
+                                uint8_t compare_op,
+                                bool register_poll,
+                                uint64_t value,
+                                struct anv_address addr)
+{
+#if GFX_VERx10 >= 350
+   if (device->info->has_64bit_semaphore_token) {
+      anv_batch_emit(batch, GENX(MI_SEMAPHORE_WAIT_64), sem) {
+         sem.CompareOperation = compare_op;
+         sem.RegisterPollMode = register_poll;
+         sem.__64bCompareDisable = register_poll;
+         sem.SemaphoreDataDword = value;
+         sem.SemaphoreAddress = addr;
+      }
+      return;
+   }
+#endif
+
+   anv_batch_emit(batch, GENX(MI_SEMAPHORE_WAIT), sem) {
+      sem.CompareOperation = compare_op;
+      sem.WaitMode = PollingMode;
+      sem.RegisterPollMode = register_poll;
+      sem.SemaphoreDataDword = value;
+      sem.SemaphoreAddress = addr;
+   }
 }

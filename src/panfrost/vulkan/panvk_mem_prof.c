@@ -114,7 +114,7 @@ panvk_mem_prof_tick(struct panvk_device *dev)
 
    struct panvk_physical_device *pdev =
       to_panvk_physical_device(dev->vk.physical);
-   uint64_t devmem = p_atomic_read(&pdev->memory.budget->heap_used);
+   uint64_t devmem = vk_memory_budget_used(pdev->memory.budget, 0);
    uint64_t cached = p_atomic_read(&dev->pool_cached_bytes);
 
    uint64_t bos = 0, va = 0, commit = 0, growable = 0, allocs = 0, frees = 0;
